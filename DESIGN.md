@@ -45,19 +45,26 @@ The relay is a durable intent log, not a best-effort queue:
   written in **one transaction before the HTTP 2xx** — so a crash after the commit is recoverable,
   and a crash before it never returned a 2xx (the client retries safely).
 - On boot, every non-terminal task is **re-hydrated** and re-enqueued in its original per-worker
-  order. A task that may already have been sent first looks for its transaction on chain.
-- **Results come from the chain, not from the counter.** Before each `.send()` the worker **pins
-  the account counter**, which marks the task as possibly sent. The counter moving doesn't show
-  that *this* task landed: every job on a worker shares it. So a retry or restart looks for the
-  transaction itself (`core/outcome.ts`):
-  - A **payment** is confirmed only if the worker's own operation carried exactly those bytes,
-    applied, and paid the fee. Nothing else the payer controls counts.
-  - A **user transaction** completed if all of its notes are spent and all of its outputs exist.
-    It failed only if it can't go through any more: it was never sent, it was included but
-    failed, or another transaction spent one of its notes. So it's safe to send the money again.
-- **Never guess.** If the node can't show the answer, the task is retried, then left in progress
-  for the next restart to finish. Sending the same transaction again is harmless: the chain
-  lets each note be spent only once.
+  order. A task that may already have been sent first checks whether its transaction went through.
+- **Results come from what spent each transaction's notes** (`core/outcome.ts`). Every job on a
+  worker shares its account counter, so the counter moving doesn't show which job moved it. The
+  relay's own operation can't settle it either. Once a transaction is sent, its bytes are public,
+  and anyone can copy them into their own operation. If theirs lands first, ours fails, but the
+  transaction has gone through.
+  - A **payment** is confirmed only if exactly its bytes were applied, whoever sent them, and paid
+    the worker its fee. It doesn't rely on outputs: the payer chooses those and could reuse ones
+    that already exist.
+  - A **user transaction** is completed only once every part has gone through. It's reported as
+    failed only if sending the money again can't pay anyone twice. If it was never sent, it's
+    enough that it can't go through and none of it has. If it may have been sent, every part's
+    notes must have been spent by something else. `relay jobs retry` and `relay jobs discard` are
+    exceptions, because the operator decides.
+- **Never guess.** If the node can't show the answer, or is behind, the task is retried, then left
+  in progress for the next restart to finish.
+- **Re-sending is safe, but can cost gas.** The chain lets each note be spent only once, so the
+  same transaction can't go through twice. Each operation that's included still costs gas, even if
+  it fails. A user transaction that fails on chain with its notes unspent is sent again, but
+  stops after 2 failures. The count is saved, so it still applies after a restart.
 - Same-tz1 ops are **serialized by a per-worker promise-chain mutex** (`runtime/workerQueue.ts`) so
   two ops from one account can't race its counter; different workers run concurrently.
 
@@ -85,6 +92,7 @@ src/
   runtime/    workerQueue (per-tz1 mutex), processor, reconcile (errors, counter-pin),
               rehydrate (boot recovery), instanceLock
   core/       framework-free domain: payment (verify-before-broadcast), inject, outcome,
+              blocks (confirmations), saplingTx (reads notes and outputs),
               broadcast, reveal, setAddress, feeSchedule, jobs (status machine)
   sapling/    pool.ts — build N tz1 worker clients from the pool secret
   store/      sqlite.ts (+ index.ts) — durable jobs / work_queue / consumed_payments

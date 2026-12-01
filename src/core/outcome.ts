@@ -1,333 +1,284 @@
-import type { TezosToolkit } from '@tezos-x/octez.js';
-import type { ContractParams } from './types.js';
+import { OpKind, type TezosToolkit } from '@tezos-x/octez.js';
+import { managerOps, type BlockContent, type Head } from './blocks.js';
 import { TransactionTooLargeError } from './broadcast.js';
+import { hasError } from './errors.js';
+import { sumAppliedTransfersTo } from './payment.js';
+import { readSaplingTx, type SaplingRecords } from './saplingTx.js';
 import { resolveSetAddress } from './setAddress.js';
+import type { ContractParams } from './types.js';
 
 /**
- * What happened to a transaction, decided from the chain.
+ * What happened to a Sapling transaction, decided from what spent its notes.
  *
- * The worker's counter can't answer this by itself. Every job on a worker uses the same
- * counter, and another job can run between two tries of this one, so "the counter moved"
- * doesn't mean "our operation landed". These checks look for the transaction itself.
+ * Nothing else can tell us:
+ *  - The worker's counter is shared by every job on that worker, so it may have moved for
+ *    another job.
+ *  - Our own operation isn't the only one that can carry the transaction. Once we send
+ *    it, its bytes are public, and anyone can copy them into their own operation. If
+ *    theirs lands first, ours fails, but the transaction has gone through.
  *
- * Each look-up reads the chain at one block and returns its level and the worker's counter
- * there. If the transaction isn't found, pin THAT counter for the next try, not a newer
- * one. An earlier try can still be included after that block, and the next look-up has to
- * cover it.
+ * Every function checks the chain at the block it's given, and throws if the node can't
+ * answer. Treat that as unknown, never as a yes or a no.
  */
+export type TransactionState =
+  /** None of its notes are spent: it hasn't gone through, but it still could. */
+  | 'open'
+  /** It went through, whoever sent it. */
+  | 'applied'
+  /** A different transaction spent one of its notes, so it can never go through. */
+  | 'dead';
 
 type Transaction = ContractParams | ContractParams[];
 
 const toGroups = (tx: Transaction): ContractParams[] => (Array.isArray(tx) ? tx : [tx]);
 
-// ── Reading a Sapling transaction ────────────────────────────────────────────
+// ── Reading a set ────────────────────────────────────────────────────────────
 
-/** One spend: cv, nullifier and rk (32 bytes each), proof (192), signature (64). */
-const SPEND_BYTES = 352;
-/** The start of one output: commitment (32 bytes), proof (192), cv (32), epk (32). */
-const OUTPUT_START_BYTES = 288;
-/** The end of one output, after its payload: nonce (24 bytes), outgoing payload (80), nonce (24). */
-const OUTPUT_END_BYTES = 128;
-
-/** What a set records when a Sapling transaction applies. */
-export interface SaplingRecords {
-  /** One for each note it spends. A set accepts each nullifier only once. */
-  nullifiers: string[];
-  /** One for each output it creates. */
-  commitments: string[];
-}
+const READ_TIMEOUT_MS = 30_000;
+/** More records than any set has. Skipping this many leaves them all out. */
+const ALL = 1_000_000_000;
 
 /**
- * Read a hex Sapling transaction. Returns undefined if it can't be read as one.
- * Layout: size of the spends (4 bytes), spends, size of the outputs (4 bytes), outputs, ...
+ * Read what a set had recorded by a block, oldest first. Records are only ever added at
+ * the end, so skipping the ones we don't need turns about a megabyte into a few hundred
+ * bytes. octez.js can't skip any. Its timeout also doesn't cover a response that stalls.
  */
-export function readSaplingTx(txHex: string): SaplingRecords | undefined {
-  const tx = Buffer.from(txHex, 'hex');
-  if (tx.length * 2 !== txHex.length) return undefined; // not hex
-  const hash = (at: number): string => tx.subarray(at, at + 32).toString('hex');
-  const nullifiers: string[] = [];
-  const commitments: string[] = [];
-  try {
-    let at = 4;
-    const spendsEnd = at + tx.readUInt32BE(0);
-    const outputsEnd = spendsEnd + 4 + tx.readUInt32BE(spendsEnd); // throws if that's past the end
-    if (outputsEnd > tx.length) return undefined;
-
-    for (; at < spendsEnd; at += SPEND_BYTES) nullifiers.push(hash(at + 32));
-    if (at !== spendsEnd) return undefined;
-
-    for (at += 4; at < outputsEnd; ) {
-      commitments.push(hash(at));
-      at += OUTPUT_START_BYTES;
-      at += 4 + tx.readUInt32BE(at) + OUTPUT_END_BYTES;
-    }
-    return at === outputsEnd ? { nullifiers, commitments } : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-// ── Reading the chain ────────────────────────────────────────────────────────
-
-interface BlockOp {
-  hash?: string;
-  contents?: {
-    source?: string;
-    counter?: string;
-    parameters?: { value?: unknown };
-    metadata?: { operation_result?: { status?: string } };
-  }[];
-}
-
-/** A block's manager operations (validation pass 3). */
-async function managerOps(client: TezosToolkit, level: number): Promise<BlockOp[]> {
-  const block = (await client.rpc.getBlock({ block: String(level) })) as { operations?: BlockOp[][] };
-  return block.operations?.[3] ?? [];
-}
-
-/** Did every part of it apply? Undefined if the block doesn't include the results. */
-function opApplied(op: BlockOp | undefined): boolean | undefined {
-  const results = op?.contents?.map((c) => c.metadata?.operation_result?.status);
-  if (!results?.length) return undefined;
-  if (results.some((status) => status !== undefined && status !== 'applied')) return false;
-  return results.every((status) => status === 'applied') || undefined;
-}
-
-/** The block a look-up reads the chain at, and the worker's counter there. */
-interface Head {
-  level: number;
-  counter: number;
-}
-
-/**
- * Pick the newest block to check. If its counter is lower than the pinned one, the node is
- * behind where it was (or we're on a different one that's behind), so it can't tell what
- * happened after the pin. That's an error, not "nothing happened".
- */
-async function readHead(client: TezosToolkit, workerTz1: string, pinnedCounter: number | null): Promise<Head> {
-  const { level } = await client.rpc.getBlockHeader();
-  const counter = Number((await client.rpc.getContract(workerTz1, { block: String(level) })).counter);
-  if (!(counter >= (pinnedCounter ?? 0))) {
-    throw new Error(`The node is behind: the worker's counter is ${counter} there, but was already ${pinnedCounter}.`);
-  }
-  return { level, counter };
-}
-
-// ── Finding the worker's own operation ───────────────────────────────────────
-
-/** An operation the worker sent, as its block recorded it. */
-export interface SentOperation {
-  hash: string;
-  level: number;
-  applied: boolean;
-}
-
-/**
- * How many of the worker's operations after the pin to check. We sign moments after
- * pinning, so almost nothing can come before ours: one that was already on its way, or a
- * `relay registry` command (which uses worker 0's key).
- */
-const MAX_OPS_AFTER_PIN = 10;
-
-/**
- * Go through the worker's operations after `pinnedCounter`, in order, looking for one that
- * carries exactly this transaction. If several do, prefer one that applied.
- *
- * Finding each operation's block takes a binary search over the counter's history: a few
- * small requests, even after a long downtime. If the node can't show one of the
- * operations, this throws instead of skipping it, because that one could be ours.
- */
-async function searchOperations(
+async function readSet(
   client: TezosToolkit,
-  workerTz1: string,
-  pinnedCounter: number,
+  set: string,
+  block: string | number,
+  skip: { nullifiers: number; commitments: number },
+): Promise<SaplingRecords> {
+  const node = client.rpc.getRpcUrl().replace(/\/+$/, '');
+  const response = await fetch(
+    `${node}/chains/main/blocks/${block}/context/contracts/${set}/single_sapling_get_diff` +
+      `?offset_nullifier=${skip.nullifiers}&offset_commitment=${skip.commitments}`,
+    { signal: AbortSignal.timeout(READ_TIMEOUT_MS) },
+  );
+  if (!response.ok) {
+    throw Object.assign(new Error(`Couldn't read a set (HTTP ${response.status}).`), { status: response.status });
+  }
+  const diff = (await response.json()) as {
+    nullifiers: string[];
+    commitments_and_ciphertexts: [commitment: string, ciphertext: unknown][];
+  };
+  return {
+    nullifiers: diff.nullifiers,
+    commitments: diff.commitments_and_ciphertexts.map(([commitment]) => commitment),
+  };
+}
+
+// ── Finding what spent a note ────────────────────────────────────────────────
+
+/**
+ * The transactions in each call to `set` that was applied, made directly or by a contract.
+ * If this part of the operation applied, so did every call it led to.
+ */
+function appliedCalls(content: BlockContent, set: string): string[][] {
+  if (content.metadata?.operation_result?.status !== 'applied') return [];
+  return [content, ...(content.metadata.internal_operation_results ?? [])]
+    .filter((call) => call.destination === set && Array.isArray(call.parameters?.value))
+    .map((call) =>
+      (call.parameters!.value as { bytes?: unknown }[]).flatMap((v) =>
+        typeof v?.bytes === 'string' ? [v.bytes.toLowerCase()] : [],
+      ),
+    );
+}
+
+/**
+ * Find the call that spent a note. `index` is the note's place in the set's list at `head`.
+ *
+ * This searches the blocks for the one where the note was spent: a few small requests,
+ * even a long time later. Then it finds the call in that block. If the node can't show
+ * the call (it may have dropped old blocks, or answered from another fork), this throws.
+ */
+async function findSpend(
+  client: TezosToolkit,
+  set: string,
+  nullifier: string,
+  index: number,
   head: Head,
-  groups: ContractParams[],
-): Promise<SentOperation | undefined> {
-  const known = new Map([[head.level, head.counter]]);
-  const counterAt = async (level: number): Promise<number> => {
-    let counter = known.get(level);
-    if (counter === undefined) {
-      try {
-        counter = Number((await client.rpc.getContract(workerTz1, { block: String(level) })).counter ?? 0);
-      } catch (e) {
-        // Nodes answer 404 for old blocks they've dropped. Those are normally from before
-        // the pin. If one isn't, the check for a missing operation below catches it.
-        if ((e as { status?: number }).status !== 404) throw e;
-        counter = 0;
-      }
-      known.set(level, counter);
+): Promise<{ txns: string[]; content: BlockContent }> {
+  const spentBy = async (level: number): Promise<boolean> => {
+    try {
+      const { nullifiers } = await readSet(client, set, level, { nullifiers: index, commitments: ALL });
+      return nullifiers.length > 0;
+    } catch (e) {
+      // Nodes answer 404 or 410 for old blocks they've dropped. Treat those as from before
+      // it was spent. If that's wrong, the call won't be in the block we find below.
+      const { status } = e as { status?: number };
+      if (status === 404 || status === 410) return false;
+      throw e;
     }
-    return counter;
   };
 
-  // Step back, further each time, to a block from before the pin.
-  for (let level = head.level, step = 8; level > 1 && (await counterAt(level)) > pinnedCounter; step *= 2) {
-    level = Math.max(level - step, 1);
+  // Step back, further each time, to a block from before it was spent. Then narrow it down.
+  let after = head.level; // spent by this block
+  let before = head.level - 1;
+  for (let step = 1; before > 0 && (await spentBy(before)); step *= 2) {
+    after = before;
+    before = Math.max(before - step, 0);
+  }
+  while (after - before > 1) {
+    const middle = Math.floor((before + after) / 2);
+    if (await spentBy(middle)) after = middle;
+    else before = middle;
   }
 
-  // Compare whole transactions, not parts: someone could hide one inside another's data.
-  const ours = JSON.stringify(groups.map((g) => g.txns.map((txn) => ({ bytes: txn.toLowerCase() }))));
-  let found: SentOperation | undefined;
-  let counter = pinnedCounter;
-
-  for (let i = 0; i < MAX_OPS_AFTER_PIN && counter < head.counter; i++) {
-    // The next operation is in the first block where the counter is past `counter`.
-    const levels = [...known];
-    let before = Math.max(0, ...levels.filter(([, c]) => c <= counter).map(([level]) => level));
-    let after = Math.min(...levels.filter(([level, c]) => c > counter && level > before).map(([level]) => level));
-    while (after - before > 1) {
-      const middle = Math.floor((before + after) / 2);
-      if ((await counterAt(middle)) > counter) after = middle;
-      else before = middle;
+  for (const { contents = [] } of await managerOps(client, after === head.level ? head.hash : after)) {
+    for (const content of contents) {
+      const txns = appliedCalls(content, set).find((call) =>
+        call.some((txn) => readSaplingTx(txn)?.nullifiers.includes(nullifier)),
+      );
+      if (txns) return { txns, content };
     }
-
-    const next = String(counter + 1);
-    const op = (await managerOps(client, after)).find(
-      (o) => o.contents?.[0]?.source === workerTz1 && o.contents[0].counter === next,
-    );
-    const lastCounter = Number(op?.contents?.[op.contents.length - 1]?.counter);
-    if (!op?.hash || !op.contents || !(lastCounter > counter)) {
-      throw new Error(`The node can't show the worker's operation with counter ${next}.`);
-    }
-    const sent = JSON.stringify(op.contents.flatMap((c) => (c.parameters ? [c.parameters.value] : [])));
-    if (sent === ours) {
-      const applied = opApplied(op);
-      if (applied === undefined) throw new Error(`The node can't show the result of operation ${op.hash}.`);
-      found = { hash: op.hash, level: after, applied };
-      if (applied) return found;
-    }
-    counter = lastCounter;
   }
-  return found;
+  throw new Error(`The node can't show what spent a note (looked in block ${after}).`);
+}
+
+/** Read what we need to follow a transaction. */
+function readTrackedTx(txn: string): SaplingRecords {
+  const records = readSaplingTx(txn);
+  if (!records?.nullifiers.length) {
+    throw new Error("This isn't a Sapling transaction that spends notes, so it can't be followed.");
+  }
+  return records;
 }
 
 /**
- * Find the operation in which the worker sent exactly this transaction, if it's on chain.
- * `pinnedCounter` is the worker's counter from before the try that may have sent it.
- * Throws if the node can't answer: treat that as unknown, never as a yes or a no.
- *
- * Payments must use this, not {@link transactionState}. See there for why.
+ * Find out exactly what happened to a transaction, from the call that spent its first
+ * note. `nullifiers` is the set's whole list at `head`.
  */
-export async function findSentOperation(
+async function findTransaction(
   client: TezosToolkit,
-  workerTz1: string,
-  pinnedCounter: number,
-  tx: Transaction,
-): Promise<{ operation: SentOperation | undefined; level: number; counter: number }> {
-  const head = await readHead(client, workerTz1, pinnedCounter);
-  const operation = await searchOperations(client, workerTz1, pinnedCounter, head, toGroups(tx));
-  return { operation, ...head };
+  set: string,
+  nullifiers: string[],
+  txn: string,
+  head: Head,
+): Promise<{ state: 'open' | 'dead' } | { state: 'applied'; content: BlockContent }> {
+  const notes = readTrackedTx(txn).nullifiers;
+  const indexes = notes.map((note) => nullifiers.indexOf(note));
+  if (indexes.every((index) => index < 0)) return { state: 'open' };
+  if (indexes.some((index) => index < 0)) return { state: 'dead' };
+  const { txns, content } = await findSpend(client, set, notes[0]!, indexes[0]!, head);
+  return txns.includes(txn.toLowerCase()) ? { state: 'applied', content } : { state: 'dead' };
 }
 
-// ── The state of a user's transaction ────────────────────────────────────────
+// ── Payments and user transactions ───────────────────────────────────────────
 
 /**
- *  - 'applied': it went through.
- *  - 'dead': something else spent one of its notes, so it can never go through.
- *  - 'open': neither, so it could still go through.
- */
-export type TransactionState = 'applied' | 'dead' | 'open';
-
-/**
- * What the chain says about a user's transaction or batch. If all of its notes are spent
- * and all of its outputs exist, it applied, whichever operation carried it. One with no
- * outputs (an unshield that uses its notes exactly) leaves only spent notes, which another
- * transaction could have spent. For that, we look for our own operation instead.
+ * The state of a fee payment, and how much the worker got from the operation that applied
+ * it (in mutez). Whoever carried it, these exact bytes pay the worker the same.
  *
- * `pinnedCounter` is the worker's counter from before the try that may have sent it, or
- * null if it was never sent. Throws if the node can't answer: treat that as unknown.
- *
- * NEVER use this to accept a payment. Whoever builds a transaction chooses its outputs, and
- * could reuse ones that already exist, then spend its notes some other way. That would
- * make it look applied. With their own transaction, that only fools them. With a payment,
- * they'd get a free job.
+ * This compares the whole transaction, and never relies on its outputs. The payer chooses
+ * those and could reuse ones that already exist, then spend the note some other way.
  */
-export async function transactionState(
+export async function paymentState(
   client: TezosToolkit,
   factoryAddress: string,
+  payment: ContractParams,
   workerTz1: string,
-  pinnedCounter: number | null,
+  head: Head,
+): Promise<{ state: TransactionState; receivedMutez: bigint }> {
+  const [txn] = payment.txns;
+  if (!txn || payment.txns.length > 1) throw new Error('A payment is exactly one transaction.');
+  const set = await resolveSetAddress(client, factoryAddress);
+  const { nullifiers } = await readSet(client, set, head.hash, { nullifiers: 0, commitments: ALL });
+  const found = await findTransaction(client, set, nullifiers, txn, head);
+  const receivedMutez = found.state === 'applied' ? sumAppliedTransfersTo([found.content], workerTz1) : 0n;
+  return { state: found.state, receivedMutez };
+}
+
+/**
+ * The state of each Sapling transaction in a user's job, in order. They're checked one by
+ * one because someone could copy just part of a batch.
+ *
+ * If a transaction's notes are all spent and its outputs all exist, it applied. This
+ * doesn't need the node to have old blocks. Whoever built it could fake that, but they'd
+ * only fool themselves. If it has no outputs (it uses its notes exactly), find the call
+ * that spent them.
+ */
+export async function transactionStates(
+  client: TezosToolkit,
+  factoryAddress: string,
   tx: Transaction,
-): Promise<{ state: TransactionState; counter: number }> {
-  const groups = toGroups(tx);
-  const head = await readHead(client, workerTz1, pinnedCounter);
-  const result = (state: TransactionState) => ({ state, counter: head.counter });
-  const weSentIt = async (): Promise<boolean> =>
-    pinnedCounter != null &&
-    (await searchOperations(client, workerTz1, pinnedCounter, head, groups))?.applied === true;
-
-  const readSet = async (set: string) => {
-    const diff = await client.rpc.getSaplingDiffByContract(set, { block: String(head.level) });
-    return {
-      nullifiers: new Set(diff.nullifiers),
-      commitments: new Set(diff.commitments_and_ciphertexts.map(([commitment]) => commitment)),
-    };
-  };
-  const sets = new Map<string, Awaited<ReturnType<typeof readSet>>>();
-
-  let notes = 0;
-  let spent = 0;
-  let outputs = 0;
-  let created = 0;
-  for (const group of groups) {
-    const records = group.txns.map(readSaplingTx);
-    if (!records.every((r) => r !== undefined)) return result((await weSentIt()) ? 'applied' : 'open');
-
+  head: Head,
+): Promise<TransactionState[]> {
+  const spentNotes = new Map<string, string[]>();
+  const outputs = new Map<string, Set<string>>();
+  const states: TransactionState[] = [];
+  for (const group of toGroups(tx)) {
     const set = await resolveSetAddress(client, factoryAddress, group.contract, group.token_id);
-    const { nullifiers, commitments } = sets.get(set) ?? (await readSet(set));
-    sets.set(set, { nullifiers, commitments });
-    for (const record of records) {
-      notes += record.nullifiers.length;
-      spent += record.nullifiers.filter((n) => nullifiers.has(n)).length;
-      outputs += record.commitments.length;
-      created += record.commitments.filter((c) => commitments.has(c)).length;
+    if (!spentNotes.has(set)) {
+      spentNotes.set(set, (await readSet(client, set, head.hash, { nullifiers: 0, commitments: ALL })).nullifiers);
+    }
+    const nullifiers = spentNotes.get(set)!;
+    for (const txn of group.txns) {
+      const records = readTrackedTx(txn);
+      if (records.commitments.length > 0 && records.nullifiers.every((note) => nullifiers.includes(note))) {
+        if (!outputs.has(set)) {
+          const { commitments } = await readSet(client, set, head.hash, { nullifiers: ALL, commitments: 0 });
+          outputs.set(set, new Set(commitments));
+        }
+        const created = outputs.get(set)!;
+        states.push(records.commitments.every((output) => created.has(output)) ? 'applied' : 'dead');
+      } else {
+        states.push((await findTransaction(client, set, nullifiers, txn, head)).state);
+      }
     }
   }
-
-  if (outputs > 0 && created === outputs && spent === notes) return result('applied');
-  if (spent === 0) return result('open');
-  if (outputs === 0 && spent === notes && (await weSentIt())) return result('applied');
-  return result('dead');
+  return states;
 }
 
-/**
- * What the block that included an operation says about it: applied (true) or not (false).
- * `confirmation()` also resolves for operations that were included but FAILED, so it can't
- * tell. Undefined if that block doesn't have the operation (for example, after a reorg) or
- * its result.
- */
-export async function includedOperationApplied(
-  client: TezosToolkit,
-  opHash: string,
-  level: number,
-): Promise<boolean | undefined> {
-  return opApplied((await managerOps(client, level)).find((op) => op.hash === opHash));
-}
+// ── Rejections ───────────────────────────────────────────────────────────────
 
-// ── Errors ───────────────────────────────────────────────────────────────────
+const SCRIPT_REJECTED = '.michelson_v1.script_rejected';
 
 /**
- * Did the transaction itself cause this error? Yes if the contract rejected it, or it's too
+ * Did the transaction itself cause this error? Yes if a contract rejected it, or it's too
  * large to ever fit. Both come from the dry runs octez.js does before it sends anything, so
  * that try sent nothing. Anything else (an unreachable node, a worker that's out of gas
  * money, a counter mismatch) is about the relay, and may have come after sending.
  */
 export function isTransactionRejected(error: unknown): boolean {
-  if (error instanceof TransactionTooLargeError) return true;
-  const errors = (error as { errors?: unknown } | null | undefined)?.errors;
   return (
-    Array.isArray(errors) &&
-    errors.some((e: { id?: unknown } | null) => typeof e?.id === 'string' && e.id.endsWith('.michelson_v1.script_rejected'))
+    error instanceof TransactionTooLargeError ||
+    hasError((error as { errors?: unknown } | null | undefined)?.errors, SCRIPT_REJECTED)
   );
 }
 
 /**
- * Does the relay's own node have a block from after `time` (in ms)? Once it has one from
- * after a transaction was submitted, it has every block the transaction could have been
- * built on. Until then, it can reject a transaction that's fine.
+ * Dry-run a user's transaction on one block. Is it rejected there because of the
+ * transaction itself? Other errors (like a worker that's out of gas money) don't count.
  */
-export async function nodeHasBlockAfter(client: TezosToolkit, time: number): Promise<boolean> {
-  const { timestamp } = await client.rpc.getBlockHeader();
-  return Date.parse(timestamp) > time;
+export async function isRejectedAt(
+  client: TezosToolkit,
+  factoryAddress: string,
+  tx: Transaction,
+  head: Head,
+): Promise<boolean> {
+  const calls = [];
+  for (const { txns, contract, token_id } of toGroups(tx)) {
+    const set = await client.contract.at(await resolveSetAddress(client, factoryAddress, contract, token_id));
+    calls.push(set.methodsObject.default!(txns));
+  }
+  const { opOb } =
+    calls.length === 1
+      ? await client.prepare.contractCall(calls[0]!)
+      : await client.prepare.batch(calls.map((c) => ({ kind: OpKind.TRANSACTION, ...c.toTransferParams() })));
+  const { contents } = (await client.rpc.simulateOperation(
+    { operation: { branch: opOb.branch, contents: opOb.contents }, chain_id: await client.rpc.getChainId() },
+    { block: head.hash },
+  )) as { contents: BlockContent[] };
+  return contents
+    .flatMap(({ metadata }) => [
+      metadata?.operation_result,
+      ...(metadata?.internal_operation_results ?? []).map((call) => call.result),
+    ])
+    .some(
+      (result) =>
+        hasError(result?.errors, SCRIPT_REJECTED) ||
+        // On its own, the dry run had the most gas any operation can have. In a batch, it's less.
+        (calls.length === 1 && hasError(result?.errors, '.gas_exhausted.operation')),
+    );
 }

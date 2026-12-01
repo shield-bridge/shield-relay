@@ -56,6 +56,8 @@ export interface WorkRow {
   opHash: string | null;
   pinnedCounter: number | null;
   attempts: number;
+  /** How many of its operations were included in a block but failed. Each one cost gas. */
+  failedSends: number;
   /** Operator-discard marker (epoch ms). Non-null ⟹ parked by `relay jobs discard`;
    *  the row stays terminal-'failed' so it is never rehydrated or executed. */
   discardedAt: number | null;
@@ -132,6 +134,9 @@ export interface Store {
    * it — a replay. Consumed before broadcast so the EXACT payment bytes are single-use.
    */
   tryConsumePaymentDigest(digest: string, jobId: string): boolean;
+  /** When a payment digest was consumed (in ms, rounded up to a second), just before it
+   *  was first sent. Undefined if it never was. */
+  paymentConsumedAt(digest: string): number | undefined;
 
   // ── work queue (the durable inbound queue) ───────────────────────────────────
   /**
@@ -152,8 +157,10 @@ export interface Store {
   setBroadcasting(taskId: string, pinnedCounter: number): void;
   setBroadcast(taskId: string, opHash: string): void;
   /** Undo setBroadcasting() after a try that's known to have sent nothing. Keeps
-   *  pinnedCounter, so a null one still means no try ever got as far as sending. */
+   *  pinnedCounter: if it's null, no try ever got as far as sending. */
   clearBroadcasting(taskId: string): void;
+  /** Count an operation that was included in a block but failed. */
+  addFailedSend(taskId: string): void;
   /** Mark the work item done AND set the job's status in one transaction. */
   completeWork(taskId: string, jobId: string, jobStatus: JobStatus, userTxHash?: string): void;
 

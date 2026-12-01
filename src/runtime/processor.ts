@@ -10,16 +10,11 @@ import { HttpError } from '../server/errors.js';
 import { frame, type StatusFrame } from '../server/statusFrames.js';
 import { toWireStatus } from '../core/jobs.js';
 import { generateJobSecret, generateMemo, hashJobSecret, checkJobSecret } from '../server/auth.js';
-import { broadcastPayment, verifyPaymentUnshield, verifyPaymentLanded, paymentDigest } from '../core/payment.js';
+import { broadcastPayment, verifyPaymentUnshield, sumAppliedTransfersTo, paymentDigest } from '../core/payment.js';
 import { injectUserTransaction } from '../core/inject.js';
+import { readHead, type Head } from '../core/blocks.js';
 import { TransactionTooLargeError } from '../core/broadcast.js';
-import {
-  findSentOperation,
-  includedOperationApplied,
-  isTransactionRejected,
-  nodeHasBlockAfter,
-  transactionState,
-} from '../core/outcome.js';
+import { isRejectedAt, isTransactionRejected, paymentState, transactionStates } from '../core/outcome.js';
 import { quoteFee, checkSubmittedTxCount } from '../core/feeSchedule.js';
 import { readCounter, classifyTaskError, type TaskErrorAction } from './reconcile.js';
 
@@ -38,6 +33,17 @@ const MAX_INJECT_TXS = 32;
 // on a guess. See classifyTaskError, and settleUserTx for the user's transaction.
 const MAX_POST_BROADCAST_RECONCILE_TRIES = 8;
 const RECONCILE_RETRY_DELAY_MS = 4000;
+// More tries for a user's transaction if checking its final state fails, so one failed
+// request doesn't leave a job stuck that the chain can settle.
+const EXTRA_SETTLE_TRIES = 4;
+// Send a user's transaction again if its operation fails on chain while its notes are
+// unspent, such as when it needed more gas than its limit. But stop after this many
+// failures. Each one costs gas, and a token contract can be written to pass every dry run
+// and then fail.
+const MAX_FAILED_SENDS = 2;
+// For errors that aren't about the transaction itself. Their text can include the node's
+// address, and any API key in it, so it only goes in the log.
+const RELAY_PROBLEM = "The relay had a problem and couldn't send this.";
 
 export interface ProcessorDeps {
   config: Config;
@@ -143,7 +149,8 @@ export class Processor {
     if (!wire) return frame(jobId, 'not_found');
     return frame(jobId, wire, {
       opHash: job.userTxHash ?? undefined,
-      error: job.errorMessage ?? undefined,
+      // Older versions could save a node's address in here.
+      error: job.errorMessage?.replace(/https?:\/\/\S+/g, '(node)'),
     });
   }
 
@@ -260,13 +267,11 @@ export class Processor {
       // covers a pre-fee-schedule job row with a null quote).
       const expectedMutez = BigInt(job.quotedFeeMutez ?? Number(this.d.config.PAYMENT_AMOUNT_MUTEZ));
 
-      // If an earlier try may have sent this payment, look for the operation that carried
-      // it. The worker's counter can't tell: another job on this worker may have moved it,
-      // and trusting it would confirm a fee nobody paid.
-      const pinned = work.broadcastState === 'none' ? null : work.pinnedCounter;
-      const earlier = pinned == null ? undefined : await this.findPayment(worker, pinned, payment, expectedMutez);
+      // If an earlier try may have sent this payment, first check whether it went through.
+      const head = work.broadcastState === 'none' ? undefined : await readHead(worker.client);
+      const landed = head !== undefined && (await this.paymentLanded(worker, payment, expectedMutez, head));
 
-      if (!earlier?.paid) {
+      if (!landed) {
         // ── THE FIREWALL: verify BEFORE broadcast ─────────────────────────────
         // Simulate the submitted op and require it unshields >= the binding fee to
         // THIS worker's own tz1. An op that pays anyone else (or pays nothing) is
@@ -274,17 +279,23 @@ export class Processor {
         // what stops a hijacker getting the relay to inject an op of their choosing
         // for free.
         //
-        // After a look-up, check at the same block. A payment that has landed can't pass
-        // this again, so on a newer block it could fail just because it landed since.
+        // After checking whether it landed, use that same block. Once a payment lands, it
+        // can't pass this again, so on a newer block it could fail just for that.
         const { ok, receivedMutez } = await verifyPaymentUnshield(
           worker.client,
           this.d.config.factoryContract,
           payment,
           worker.tezosAddress,
           expectedMutez,
-          earlier?.level,
+          head?.hash,
         );
         if (!ok) {
+          // An earlier try may have sent it, and a node that's behind might not have what
+          // it was built on yet. So only a block from after that try can rule it out.
+          const firstTry = this.d.store.paymentConsumedAt(paymentDigest(payment));
+          if (head && !(firstTry !== undefined && head.time > firstTry)) {
+            throw new Error("The node is behind: its newest block isn't from after this payment's first try.");
+          }
           return this.failPayment(
             taskId,
             job.jobId,
@@ -301,11 +312,9 @@ export class Processor {
         }
 
         const stopTimer = this.d.metrics.broadcast.startTimer({ kind: 'payment' });
-        // Pin BEFORE send. After a look-up, pin the counter it saw, not a newer one (see
-        // outcome.ts).
-        const counter = earlier?.counter ?? (await readCounter(worker.client, worker.tezosAddress));
-        this.d.store.setBroadcasting(taskId, counter);
-        const { hash, level } = await broadcastPayment(
+        const counter = await readCounter(worker.client, worker.tezosAddress);
+        this.d.store.setBroadcasting(taskId, counter); // pin BEFORE send
+        const sent = await broadcastPayment(
           worker.client,
           this.d.config.factoryContract,
           payment,
@@ -319,19 +328,18 @@ export class Processor {
 
         // Post-confirmation applied-check — closes the proof-malleability race. The
         // pre-broadcast simulation can't see a same-note double-spend that two workers
-        // both pass; the LOSER lands on-chain as `failed`. Require the op actually
-        // applied AND paid the worker before flipping the job to confirmed.
-        const onChain = await verifyPaymentLanded(worker.client, hash, level, worker.tezosAddress, expectedMutez);
-        if (!onChain.ok) {
-          // If that block doesn't show its result, it may have moved (a reorg). Don't fail
-          // it: the next try looks for it.
-          if ((await includedOperationApplied(worker.client, hash, level)) === undefined) {
-            throw new Error(`Payment op ${hash} was confirmed, but its result wasn't found yet.`);
-          }
+        // both pass; the LOSER lands on-chain as `failed`, and pays nothing. But if
+        // someone copied this exact payment and theirs landed first, ours fails even
+        // though the fee was paid, so check for that before failing it.
+        const paidMutez = sumAppliedTransfersTo(sent.contents, worker.tezosAddress);
+        if (
+          paidMutez < expectedMutez &&
+          !(await this.paymentLanded(worker, payment, expectedMutez, await readHead(worker.client, sent.level)))
+        ) {
           return this.failPayment(
             taskId,
             job.jobId,
-            `Payment op ${hash} did not apply / underpaid on-chain (${onChain.receivedMutez} mutez to the worker, need >= ${expectedMutez}).`,
+            `Payment op ${sent.hash} did not apply / underpaid on-chain (${paidMutez} mutez to the worker, need >= ${expectedMutez}).`,
           );
         }
       }
@@ -347,23 +355,22 @@ export class Processor {
     }
   }
 
-  /**
-   * Did this worker send exactly this payment, and did it pay the fee? `pinnedCounter` is
-   * the worker's counter from before the try that may have sent it. Also returns the
-   * block it looked at, and the counter to pin for the next try.
-   */
-  private async findPayment(
+  /** By `head`, had this payment gone through (whoever sent it) and paid this worker its fee? */
+  private async paymentLanded(
     worker: Worker,
-    pinnedCounter: number,
     payment: ContractParams,
     expectedMutez: bigint,
-  ): Promise<{ paid: boolean; level: number; counter: number }> {
+    head: Head,
+  ): Promise<boolean> {
     const { client, tezosAddress } = worker;
-    const { operation, ...head } = await findSentOperation(client, tezosAddress, pinnedCounter, payment);
-    const paid =
-      operation?.applied === true &&
-      (await verifyPaymentLanded(client, operation.hash, operation.level, tezosAddress, expectedMutez)).ok;
-    return { paid, ...head };
+    const { state, receivedMutez } = await paymentState(
+      client,
+      this.d.config.factoryContract,
+      payment,
+      tezosAddress,
+      head,
+    );
+    return state === 'applied' && receivedMutez >= expectedMutez;
   }
 
   /** Mark a payment terminally failed for a KNOWN failure (verification / applied-check
@@ -384,24 +391,31 @@ export class Processor {
     taskId: string,
     jobId: string,
     msg: string,
+    cause?: string,
   ): void {
     const status = kind === 'inject_user_tx' ? 'user_tx_failed' : 'payment_failed';
     this.reconcileTries.delete(taskId);
     this.d.store.setWorkState(taskId, 'failed');
     this.d.store.setJobStatus(jobId, status, { errorMessage: msg });
     this.d.metrics.jobs.inc({ status });
-    this.d.logger.warn({ jobId, taskId, msg }, `${kind} failed`);
+    this.d.logger.warn({ jobId, taskId, msg, cause }, `${kind} failed`);
   }
 
-  private userTxState(worker: Worker, pinnedCounter: number | null, tx: ContractParams | ContractParams[]) {
-    return transactionState(worker.client, this.d.config.factoryContract, worker.tezosAddress, pinnedCounter, tx);
+  private userTxStates(worker: Worker, tx: ContractParams | ContractParams[], head: Head) {
+    return transactionStates(worker.client, this.d.config.factoryContract, tx, head);
   }
 
   /**
    * The user's transaction has used up its retries. Decide from the chain, never by
-   * guessing. Only report a failure if it can't go through any more: after a failure, the
-   * user may send the money again, and if both went through they'd pay twice. Returns
-   * false if it might still go through. `since` is when its first error happened.
+   * guessing. `since` is when its first error happened. Returns false if it might still go
+   * through, and throws if the chain can't be checked.
+   *
+   * After a failure, the user may send the money again, so only report one if nobody can
+   * be paid twice:
+   *  - If it was never sent, only the user and this relay have its bytes. It's enough
+   *    that it can't go through as a whole, and that no part of it already has.
+   *  - If it may have been sent, its bytes may be public, and anyone can still send any
+   *    part whose notes are unspent. Every part must be dead.
    */
   private async settleUserTx(
     taskId: string,
@@ -410,36 +424,43 @@ export class Processor {
     err: unknown,
     since: number,
   ): Promise<boolean> {
-    const msg = err instanceof Error ? err.message : 'task failed';
+    const cause = err instanceof Error ? err.message : String(err);
     const fail = (reason: string): true => {
-      this.failTask('inject_user_tx', taskId, jobId, reason);
+      this.failTask('inject_user_tx', taskId, jobId, reason, cause);
       return true;
     };
     const work = this.d.store.getWork(taskId);
-    if (!work || work.pinnedCounter == null) return fail(msg); // no try got as far as sending
+    if (!work || work.pinnedCounter == null) return fail(RELAY_PROBLEM); // no try got as far as sending
+
     const neverSent = work.broadcastState === 'none';
-    try {
-      const tx = JSON.parse(work.payloadJson) as ContractParams | ContractParams[];
-      const { state } = await this.userTxState(worker, neverSent ? null : work.pinnedCounter, tx);
-      if (state === 'applied') {
-        this.completeUserTx(taskId, jobId, work.opHash ?? 'recovered-on-restart');
-        return true;
-      }
-      if (state === 'dead') {
-        return fail("One of this transaction's notes has already been spent, so it can't go through.");
-      }
-      // Its notes are unspent, so if it was ever sent, it could still go through. If it
-      // wasn't, it's up to us, and we won't send it once a node that has everything it
-      // could have been built on rejects it.
-      if (neverSent && isTransactionRejected(err) && (await nodeHasBlockAfter(worker.client, since))) {
-        return fail(
-          err instanceof TransactionTooLargeError
-            ? msg
-            : `The contract rejected this transaction, so it was never sent (${msg}).`,
-        );
-      }
-    } catch (e) {
-      this.d.logger.warn({ taskId, err: String(e) }, 'could not look for the user transaction on chain');
+    const tx = JSON.parse(work.payloadJson) as ContractParams | ContractParams[];
+    const head = await readHead(worker.client);
+    const states = await this.userTxStates(worker, tx, head);
+    if (states.every((state) => state === 'applied')) {
+      this.completeUserTx(taskId, jobId, work.opHash ?? 'recovered-on-restart');
+      return true;
+    }
+    const isDead = neverSent
+      ? states.includes('dead') && !states.includes('applied')
+      : states.every((state) => state === 'dead');
+    if (isDead) {
+      return fail("One of this transaction's notes has already been spent, so it can't go through.");
+    }
+    // Was it rejected because of the transaction itself? A node that's behind can reject a
+    // good one, and requests may reach different nodes. So check on one block that has
+    // everything it could have been built on: one from after it was submitted.
+    if (
+      neverSent &&
+      !states.includes('applied') &&
+      isTransactionRejected(err) &&
+      head.time > since &&
+      (await isRejectedAt(worker.client, this.d.config.factoryContract, tx, head))
+    ) {
+      return fail(
+        err instanceof TransactionTooLargeError
+          ? cause
+          : `The contract rejected this transaction, so it was never sent (${cause}).`,
+      );
     }
     return false;
   }
@@ -468,13 +489,18 @@ export class Processor {
       action = classifyTaskError(broadcastState, tries, MAX_POST_BROADCAST_RECONCILE_TRIES);
     } else if (tries < MAX_POST_BROADCAST_RECONCILE_TRIES) {
       action = 'reconcile';
-    } else if (await this.settleUserTx(taskId, jobId, this.d.workers[poolIndex]!, err, since)) {
-      return;
     } else {
-      action = 'park';
+      try {
+        if (await this.settleUserTx(taskId, jobId, this.d.workers[poolIndex]!, err, since)) return;
+        action = 'park';
+      } catch (e) {
+        this.d.logger.warn({ jobId, taskId, err: String(e) }, 'could not check the user transaction on chain');
+        const maxTries = MAX_POST_BROADCAST_RECONCILE_TRIES + EXTRA_SETTLE_TRIES;
+        action = tries < maxTries ? 'reconcile' : 'park';
+      }
     }
 
-    if (action === 'fail') return this.failTask(kind, taskId, jobId, msg);
+    if (action === 'fail') return this.failTask(kind, taskId, jobId, RELAY_PROBLEM, msg);
 
     if (action === 'reconcile') {
       // Re-run the task, which looks for it on chain first if it may have been sent. Leave
@@ -506,60 +532,52 @@ export class Processor {
     const job = this.d.store.getJob(work.jobId);
     if (!job) return;
     const worker = this.d.workers[work.poolIndex]!;
-    // Set if an earlier try may have sent it: the worker's counter from before that try.
-    const pinned = work.broadcastState === 'none' ? null : work.pinnedCounter;
+    const maybeSent = work.broadcastState !== 'none'; // by an earlier try
 
     try {
       this.d.store.setWorkState(taskId, 'running');
 
       const userTransaction = JSON.parse(work.payloadJson) as ContractParams | ContractParams[];
 
-      // If an earlier try may have sent it, look for it on chain. The worker's counter
-      // can't tell (see outcome.ts). If it isn't there, sending the same transaction again
-      // is safe: the chain won't let its notes be spent twice.
-      const earlier = pinned == null ? undefined : await this.userTxState(worker, pinned, userTransaction);
-
-      let opHash: string;
-      if (earlier?.state === 'applied') {
-        opHash = work.opHash ?? 'recovered-on-restart';
-      } else {
-        const stopTimer = this.d.metrics.broadcast.startTimer({ kind: 'user_tx' });
-        // Pin BEFORE send. After a look-up, pin the counter it saw, not a newer one (see
-        // outcome.ts).
-        const counter = earlier?.counter ?? (await readCounter(worker.client, worker.tezosAddress));
-        this.d.store.setBroadcasting(taskId, counter);
-        const sent = await injectUserTransaction(
-          worker.client,
-          this.d.config.factoryContract,
-          userTransaction,
-          this.d.config.CONFIRMATIONS_PHASE2,
-          (h) => this.d.store.setBroadcast(taskId, h),
-        );
-        stopTimer();
-
-        // Confirmed means included, not applied: an included operation can still fail. Only
-        // report success if it applied, in this operation or (if its block can't say, or
-        // another operation got there first) anywhere else on chain.
-        const applied = await includedOperationApplied(worker.client, sent.hash, sent.level);
-        if (!applied && (await this.userTxState(worker, counter, userTransaction)).state !== 'applied') {
-          if (applied === undefined) {
-            throw new Error(`Operation ${sent.hash} was confirmed, but its result wasn't found yet.`);
-          }
-          return this.failTask(
-            'inject_user_tx',
-            taskId,
-            job.jobId,
-            `Operation ${sent.hash} was included but failed on chain.`,
-          );
+      // If an earlier try may have sent it, first check whether it went through. If it
+      // didn't, sending the same transaction again is safe: the chain won't let its notes
+      // be spent twice.
+      if (maybeSent) {
+        const states = await this.userTxStates(worker, userTransaction, await readHead(worker.client));
+        if (states.every((state) => state === 'applied')) {
+          return this.completeUserTx(taskId, job.jobId, work.opHash ?? 'recovered-on-restart');
         }
-        opHash = sent.hash;
+      }
+      if (work.failedSends >= MAX_FAILED_SENDS) {
+        throw new Error(`It has failed on chain ${work.failedSends} times, so it won't be sent again.`);
       }
 
-      this.completeUserTx(taskId, job.jobId, opHash);
+      const stopTimer = this.d.metrics.broadcast.startTimer({ kind: 'user_tx' });
+      const counter = await readCounter(worker.client, worker.tezosAddress);
+      this.d.store.setBroadcasting(taskId, counter); // pin BEFORE send
+      const sent = await injectUserTransaction(
+        worker.client,
+        this.d.config.factoryContract,
+        userTransaction,
+        this.d.config.CONFIRMATIONS_PHASE2,
+        (h) => this.d.store.setBroadcast(taskId, h),
+      );
+      stopTimer();
+
+      // It was included, but an included operation can still fail. Usually we try again,
+      // but if someone copied the transaction and theirs landed first, it has gone through.
+      if (!sent.applied) {
+        this.d.store.addFailedSend(taskId);
+        const states = await this.userTxStates(worker, userTransaction, await readHead(worker.client));
+        if (!states.every((state) => state === 'applied')) {
+          throw new Error(`Operation ${sent.hash} was included but failed on chain.`);
+        }
+      }
+      this.completeUserTx(taskId, job.jobId, sent.hash);
     } catch (e) {
       // If the transaction was rejected, this try sent nothing. Record that, unless an
       // earlier try may have sent it.
-      if (pinned == null && isTransactionRejected(e)) this.d.store.clearBroadcasting(taskId);
+      if (!maybeSent && isTransactionRejected(e)) this.d.store.clearBroadcasting(taskId);
       // Otherwise it may have landed — never report a false user_tx_failed.
       await this.onTaskError('inject_user_tx', taskId, job.jobId, work.poolIndex, e);
     }
