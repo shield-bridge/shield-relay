@@ -52,17 +52,19 @@ The relay is a single-port [Fastify](https://fastify.dev) app serving JSON over 
 
 ### 2.2 CORS & preflight
 
-A global `onRequest` hook (`server.ts:42-53`) sets these CORS headers on every response that **reaches it** — including route-not-found `404`s and `HttpError` `4xx`/`5xx`, since those are produced during/after routing:
+A global `onRequest` hook (`server.ts:44-55`) sets these CORS headers on every response that **reaches it** — including route-not-found `404`s and `HttpError` `4xx`/`5xx`, since those are produced during/after routing:
 
 ```
 access-control-allow-origin: *
 access-control-allow-methods: GET, POST, OPTIONS
-access-control-allow-headers: content-type
+access-control-allow-headers: content-type, x-job-secret
 ```
+
+`x-job-secret` is listed because the status poll (§4.4) carries the job's token in that header. A browser client preflights that request and will not send it unless the header is allowed.
 
 CORS is intentionally permissive (`*`) and there is **no credentialed/cookie surface** — no `access-control-allow-credentials` header is set. Any `OPTIONS` request (on any path, even nonexistent ones — the hook runs before routing) short-circuits to **`204 No Content`** with an empty body after the CORS headers are applied.
 
-> **Exception — the `429` rate-limit response.** `@fastify/rate-limit` is registered (`server.ts:34`) **before** the CORS `onRequest` hook is added (`server.ts:42`). The plugin installs its own `onRequest` hook, which — by registration order — runs first; on a throttled request it emits the `429` and short-circuits the hook chain, so the CORS hook never executes. A throttled browser XHR therefore likely sees a CORS failure rather than a readable `429`. CORS coverage is "every response except the rate-limit `429`."
+> **Exception — the `429` rate-limit response.** `@fastify/rate-limit` is registered (`server.ts:34`) **before** the CORS `onRequest` hook is added (`server.ts:44`). The plugin installs its own `onRequest` hook, which — by registration order — runs first; on a throttled request it emits the `429` and short-circuits the hook chain, so the CORS hook never executes. A throttled browser XHR therefore likely sees a CORS failure rather than a readable `429`. CORS coverage is "every response except the rate-limit `429`."
 
 ### 2.3 Rate limiting
 
