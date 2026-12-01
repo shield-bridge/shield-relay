@@ -151,6 +151,9 @@ export interface Store {
   setWorkState(taskId: string, state: WorkState): void;
   setBroadcasting(taskId: string, pinnedCounter: number): void;
   setBroadcast(taskId: string, opHash: string): void;
+  /** Undo setBroadcasting() after a try that's known to have sent nothing. Keeps
+   *  pinnedCounter, so a null one still means no try ever got as far as sending. */
+  clearBroadcasting(taskId: string): void;
   /** Mark the work item done AND set the job's status in one transaction. */
   completeWork(taskId: string, jobId: string, jobStatus: JobStatus, userTxHash?: string): void;
 
@@ -175,8 +178,8 @@ export interface Store {
    * Re-arm a terminal-'failed' work row to 'queued' so the NEXT boot rehydrate resumes it.
    * Resets job.status to the post-enqueue value for its kind (matches the normal-flow pairing
    * AND blocks a duplicate re-submit) and clears errorMessage — all in ONE transaction.
-   * LEAVES broadcastState/pinnedCounter/opHash/attempts intact so the boot counter-pin reconcile
-   * can skip a re-broadcast that already landed. NEVER broadcasts. No-op unless state is 'failed'.
+   * LEAVES broadcastState/pinnedCounter/opHash/attempts intact so the next boot looks for it on
+   * chain first, and skips a re-broadcast that already landed. NEVER broadcasts. No-op unless state is 'failed'.
    */
   retryWork(taskId: string): MutationResult;
   /**

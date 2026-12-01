@@ -9,8 +9,9 @@ import type { Logger } from '../observability/logger.js';
  * sequential-per-worker order across the restart boundary and resuming any
  * paid-but-unfinished job that a crash interrupted.
  *
- * `runTask` is restart-safe (counter-pin reconcile + same-job-idempotent payment
- * consume), so a mid-flight broadcast is reconciled, never blindly re-sent.
+ * `runTask` is restart-safe (it looks on chain for anything that may have been sent, and
+ * payment consumption is same-job-idempotent), so a mid-flight broadcast is never
+ * blindly re-sent.
  * Returns the number of tasks resumed.
  */
 export function rehydrate(

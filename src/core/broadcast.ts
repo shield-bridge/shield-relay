@@ -9,6 +9,14 @@ import type { TezosToolkit, ContractMethodObject, ContractProvider } from '@tezo
  */
 const HARD_GAS_LIMIT_PER_OP = 1_040_000;
 
+/** A transaction that needs more gas than one operation can ever have, so it can never be sent. */
+export class TransactionTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TransactionTooLargeError';
+  }
+}
+
 /**
  * Send a Set-contract `default` call (a sapling op) with the gas limit capped at the
  * protocol per-operation maximum. If the op genuinely CONSUMES more than the cap (a
@@ -28,7 +36,7 @@ export async function sendSaplingOpCapped(
     `[relay-broadcast ${label}] consumed=${consumedGas} gas · octez-limit=${est.gasLimit} · storage=${est.storageLimit} · fee=${est.suggestedFeeMutez}mutez · cap=${HARD_GAS_LIMIT_PER_OP}`,
   );
   if (consumedGas > HARD_GAS_LIMIT_PER_OP) {
-    throw new Error(
+    throw new TransactionTooLargeError(
       `This sapling operation needs ${consumedGas} gas, over the ${HARD_GAS_LIMIT_PER_OP} per-operation cap — the transaction is too large to inject (likely too many input notes; the shielded balance may need consolidating).`,
     );
   }

@@ -12,8 +12,8 @@ const BULK_CAP = 1000;
  * as terminal-'failed' (a paid-but-undelivered phase-2 inject is the case that matters).
  *
  * THE load-bearing rule: this CLI is a SEPARATE process from `relay start`. The whole
- * crash-safety model (counter-pin reconcile) is sound ONLY because a single process owns
- * all writes to a worker's tz1. So `list`/`show` are pure reads (always safe), but the
+ * crash-safety model (counter pins) is sound ONLY because a single process runs the jobs
+ * on a worker's tz1. So `list`/`show` are pure reads (always safe), but the
  * mutators (`retry`/`discard`) REFUSE while a relay is live — they re-arm durable rows for
  * the relay's OWN boot rehydrate to resume; they never broadcast themselves.
  */

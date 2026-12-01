@@ -44,13 +44,20 @@ The relay is a durable intent log, not a best-effort queue:
 - A **SQLite work-queue** (`store/`) is the durable source of truth. Every job/task state change is
   written in **one transaction before the HTTP 2xx** — so a crash after the commit is recoverable,
   and a crash before it never returned a 2xx (the client retries safely).
-- On boot, every non-terminal task is **re-hydrated** and **reconciled**, then re-enqueued in its
-  original per-worker order.
-- **No double-broadcast.** Before each `.send()` the worker **pins the account counter**; on
-  restart, reconcile reads the *current* on-chain counter + recent ops to decide whether the op
-  already landed, and re-sends **at most once** (parking to a dead-letter after that). The replay
-  guard (Phase 1) and the `payment_confirmed` status gate (Phase 2) make an accidental re-send
-  harmless regardless.
+- On boot, every non-terminal task is **re-hydrated** and re-enqueued in its original per-worker
+  order. A task that may already have been sent first looks for its transaction on chain.
+- **Results come from the chain, not from the counter.** Before each `.send()` the worker **pins
+  the account counter**, which marks the task as possibly sent. The counter moving doesn't show
+  that *this* task landed: every job on a worker shares it. So a retry or restart looks for the
+  transaction itself (`core/outcome.ts`):
+  - A **payment** is confirmed only if the worker's own operation carried exactly those bytes,
+    applied, and paid the fee. Nothing else the payer controls counts.
+  - A **user transaction** completed if all of its notes are spent and all of its outputs exist.
+    It failed only if it can't go through any more: it was never sent, it was included but
+    failed, or another transaction spent one of its notes. So it's safe to send the money again.
+- **Never guess.** If the node can't show the answer, the task is retried, then left in progress
+  for the next restart to finish. Sending the same transaction again is harmless: the chain
+  lets each note be spent only once.
 - Same-tz1 ops are **serialized by a per-worker promise-chain mutex** (`runtime/workerQueue.ts`) so
   two ops from one account can't race its counter; different workers run concurrently.
 
@@ -75,9 +82,9 @@ src/
   config/     schema.ts (zod, the only env reader) + load.ts
   server/     Fastify HTTP: routes, auth (per-job secret), /status frames,
               health (/healthz,/readyz), info (/.well-known/shield-relay.json)
-  runtime/    workerQueue (per-tz1 mutex), processor, reconcile (counter-pin),
+  runtime/    workerQueue (per-tz1 mutex), processor, reconcile (errors, counter-pin),
               rehydrate (boot recovery), instanceLock
-  core/       framework-free domain: payment (verify-before-broadcast), inject,
+  core/       framework-free domain: payment (verify-before-broadcast), inject, outcome,
               broadcast, reveal, setAddress, feeSchedule, jobs (status machine)
   sapling/    pool.ts — build N tz1 worker clients from the pool secret
   store/      sqlite.ts (+ index.ts) — durable jobs / work_queue / consumed_payments

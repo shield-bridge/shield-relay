@@ -24,7 +24,7 @@ Status is delivered by **polling** `GET /status/:jobId`. (The earlier WebSocket 
 ### 1.2 What the relay can and cannot see
 
 - The relay reads the **public, transparent** outputs of the payment unshield via RPC `simulate_operation` (the `internal_operation_results` transfers). It never decrypts Sapling notes.
-- The user's Phase-2 transaction is **opaque** to the relay: `ContractParams.txns` are hex-encoded Sapling transactions passed verbatim into the contract call; the relay never decodes them. It only chooses which Set contract to target from the out-of-band `contract` / `token_id` fields.
+- The user's Phase-2 transaction is **opaque** to the relay: `ContractParams.txns` are hex-encoded Sapling transactions passed verbatim into the contract call; the relay can't decrypt them. It chooses which Set contract to target from the out-of-band `contract` / `token_id` fields. To find out whether a transaction landed, it reads only the nullifiers and output commitments, which anyone can see once it's on chain (§7.5).
 
 ### 1.3 Bounded trust
 
@@ -406,9 +406,9 @@ The store tracks **8** internal `JobStatus` values; only **7** are ever exposed 
 | `verifying_payment` | `verifying_payment` | Payment broadcasting / awaiting confirmation / applied-check. |
 | `payment_confirmed` | `payment_confirmed` | Fee confirmed; ready for Phase 2. |
 | `injecting_user_tx` | `injecting_user_tx` | User op enqueued / broadcasting. |
-| `completed` | `completed` | User op confirmed. Carries the op hash. |
+| `completed` | `completed` | User transaction applied on chain. Carries the op hash. |
 | `payment_failed` | `payment_failed` | Phase-1 failure (pre-broadcast or chain-confirmed-negative). |
-| `user_tx_failed` | `user_tx_failed` | Phase-2 failure. |
+| `user_tx_failed` | `user_tx_failed` | Phase-2 failure: the transaction can't go through any more (§7.5). |
 
 `toWireStatus()` returns the status unchanged if it is a wire status, else `null`. `getStatus()` turns a `null` wire status into a `not_found` frame. Therefore **`info_generated` is reported as `not_found`** — a client polling immediately after `get-worker-info` (before the payment is queued) correctly sees `not_found`; this is expected, not an error.
 
@@ -445,16 +445,16 @@ The store tracks **8** internal `JobStatus` values; only **7** are ever exposed 
             POST /submit-user-transaction
                           │  (gate: status == payment_confirmed; tx count ≤ cap & ≤ 32)
                           ▼
-                 [injecting_user_tx] ──(pre-broadcast error)──▶ [user_tx_failed]
+                 [injecting_user_tx] ──(can't go through any more, §7.5)──▶ [user_tx_failed]
                           │
-                  (confirmed)
+                  (applied on chain)
                           ▼
                     [completed]   ── GET /status ──▶ status: completed + opHash
 ```
 
 State transitions are guarded by a compare-and-advance (`enqueueWork` advances the status only from the expected prior status, atomically with inserting the work row); a concurrent change makes the enqueue return `null`, surfaced as a `409`.
 
-> A *post-broadcast* unknown error never produces `*_failed`: the job is left in-progress (`verifying_payment` / `injecting_user_tx`) and reconciled or parked, to avoid reporting a phantom failure for an op that may have landed. Thus `*_failed` strictly means a pre-broadcast or chain-confirmed-negative failure.
+> An unknown error never produces `*_failed` if the op may have been sent: the job is left in-progress (`verifying_payment` / `injecting_user_tx`), and the relay looks for the transaction on chain and retries. If that doesn't settle it, the job is parked until the relay restarts. This avoids reporting a failure for an op that may have landed. Thus `payment_failed` strictly means a pre-broadcast or chain-confirmed-negative failure, and `user_tx_failed` means the transaction can't go through any more (§7.5).
 
 ### 5.4 TTL / expiry
 
@@ -497,7 +497,7 @@ This is **robust by construction**: an unshield's recipient lives in client-chos
 
 ### 6.3 Replay guard (`paymentDigest`)
 
-`paymentDigest(payment)` is the SHA-256 hex of the concatenated `payment.txns`. It is the atomic, **order-sensitive** replay key. It is **consumed before broadcast** via the store's `consumed_payments` table, making the exact payment bytes single-use — one payment cannot be parlayed into two jobs. Consumption is same-job idempotent (a matching `jobId` on the existing digest row returns success, which is what makes crash-resume safe); a *different* `jobId` on the same digest is rejected as a replay.
+`paymentDigest(payment)` is the SHA-256 hex of the concatenated `payment.txns`. It is the atomic, **order-sensitive** replay key. Letter case is ignored, because it doesn't change the bytes. It is **consumed before broadcast** via the store's `consumed_payments` table, making the exact payment bytes single-use — one payment cannot be parlayed into two jobs. Consumption is same-job idempotent (a matching `jobId` on the existing digest row returns success, which is what makes crash-resume safe); a *different* `jobId` on the same digest is rejected as a replay.
 
 ### 6.4 Broadcast & confirmations
 
@@ -507,15 +507,23 @@ This is **robust by construction**: an unshield's recipient lives in client-chos
 
 After confirmation the relay re-reads the inclusion block (manager ops live at validation **pass index 3**), finds the op by hash, and re-sums the applied transfers to the worker, requiring `receivedMutez >= expectedMutez`. This closes a **proof-malleability race**: two re-randomized unshields spending the *same* note can both pass pre-broadcast simulation (where the note is still unspent) and be broadcast on different workers; one lands, the other is included as `failed` (nullifier double-spend). A `failed` op contributes `0`, so it fails the applied-check. Pre-broadcast simulation and the post-confirmation applied-check are **both required and not redundant.**
 
-On crash-resume (a job was broadcast but never applied-checked), `verifyPaymentLandedByScan` recovers the inclusion level by scanning back from head up to a max depth. If the op is not found in the window (deep downtime), it returns `{ checked: false, ... }`, which the processor accepts with a warning (a residual would require both an active malleability attack *and* a long outage).
+**When a payment may have been sent but its result isn't known** (after a crash or a lost reply), the relay looks for the operation that carried it (`findSentOperation`). It goes through the worker's operations after the pinned counter, in order. It accepts only one that carries exactly this payment and passes the same applied-check. Nothing else is proof:
+
+- The worker's **counter** is shared by every job on that worker, so it may have moved for another job.
+- The payment's **nullifier** shows only that its note was spent, perhaps by a different transaction.
+- The payment's **output commitments** are chosen by the payer, who could reuse existing ones.
+
+If the node can't show one of those operations (for example, it has dropped old blocks), or its newest block is from before the pin, the relay doesn't guess. It retries, then leaves the job in `verifying_payment` until it restarts. To find older operations, use a node that keeps more history.
 
 ### 6.6 Processor ordering (fresh broadcast)
+
+A retry of a payment that may have been sent looks for it first (§6.5). Step 1 then checks it on the same block as that look-up: on a newer one, it could fail just because the payment has landed since.
 
 1. `verifyPaymentUnshield` — on `!ok`, fail with `Payment verification failed: unshield pays <receivedMutez> mutez to the worker, need >= <expectedMutez>.`
 2. consume `paymentDigest` — on collision with another job, fail with `Payment already consumed (replay).`
 3. pin the counter (`setBroadcasting`) **before** send.
 4. `broadcastPayment`.
-5. `verifyPaymentLanded` — on `!ok`, fail with `Payment op <hash> did not apply / underpaid on-chain (<receivedMutez> mutez to the worker, need >= <expectedMutez>).`
+5. `verifyPaymentLanded` — if the block doesn't show the operation's result (for example, after a reorg), check again later. On any other `!ok`, fail with `Payment op <hash> did not apply / underpaid on-chain (<receivedMutez> mutez to the worker, need >= <expectedMutez>).`
 
 ---
 
@@ -523,7 +531,7 @@ On crash-resume (a job was broadcast but never applied-checked), `verifyPaymentL
 
 ### 7.1 What is broadcast
 
-Phase 2 broadcasts the user's real Sapling op from the **broadcast worker's `tz1`** (distinct from the payment worker). The payload is a `ContractParams` (single) or `ContractParams[]` (batch). Each element's `txns` are **opaque** hex Sapling txns the relay never decodes; they are passed verbatim to `setContract.methodsObject.default(params.txns)`.
+Phase 2 broadcasts the user's real Sapling op from the **broadcast worker's `tz1`** (distinct from the payment worker). The payload is a `ContractParams` (single) or `ContractParams[]` (batch). Each element's `txns` are **opaque** hex Sapling txns the relay can't decrypt; they are passed verbatim to `setContract.methodsObject.default(params.txns)`.
 
 ### 7.2 Asset routing
 
@@ -544,9 +552,37 @@ The target Set contract is resolved per element by reading the V2 Factory storag
 
 ### 7.4 opHash capture & confirmations
 
-The op hash is captured synchronously via `onBroadcast(op.hash)` immediately after `.send()` and **before** awaiting `op.confirmation(CONFIRMATIONS_PHASE2)` (default `1`). A captured hash therefore does **not** imply confirmation. On confirmation, `completeWork(..., 'completed', opHash)` stores the hash as `userTxHash`, later surfaced as both `operationHash` and `userTxHash` in the `completed` frame.
+The op hash is captured synchronously via `onBroadcast(op.hash)` immediately after `.send()` and **before** awaiting `op.confirmation(CONFIRMATIONS_PHASE2)` (default `1`). A captured hash therefore does **not** imply confirmation, and a confirmed op can still have failed. Once the transaction has applied (§7.5), `completeWork(..., 'completed', opHash)` stores the hash as `userTxHash`, later surfaced as both `operationHash` and `userTxHash` in the `completed` frame.
 
-### 7.5 Two independent Phase-2 caps (distinct status codes)
+### 7.5 Results and retries
+
+`confirmation()` also resolves for an op that was included but **failed**, so the relay then reads the op's result from its block:
+
+| Result | Job |
+|---|---|
+| Every part applied | `completed` |
+| Failed, and the transaction hasn't applied in any other op | `user_tx_failed` |
+| Not shown (for example, after a reorg) | `completed` if the transaction is on chain. Otherwise, retry. |
+
+Any other error is retried up to 8 times, 4 s apart. The fee is already paid, so this includes errors before anything was sent. If an earlier try may have sent the transaction, the relay first checks what the chain says (`transactionState`):
+
+| State | When | Retry |
+|---|---|---|
+| `applied` | All of its notes are spent and all of its outputs exist. If it has no outputs (an unshield that uses its notes exactly), another transaction could have spent those notes. So the relay looks for its own op instead, as in §6.5. | Mark the job `completed`. |
+| `dead` | Another transaction spent one of its notes, so it can never go through. | Try again. |
+| `open` | Neither. | Send the same transaction again. This is safe, because each note can be spent only once. |
+
+After the last retry, the relay reports `user_tx_failed` only if the transaction **can't go through any more**. The user can then safely send the money again: if the first one could still land, they might pay twice. That means one of these is true:
+
+- No try got as far as sending it.
+- It's `dead`.
+- It was never sent, the contract still rejects it (or it needs more gas than one op can have), and the relay's node has a block from after the first error. By then, the node has every block the transaction could have been built on. A node that's behind can reject a good transaction.
+
+If it's `applied`, the job is `completed`. In any other case, the relay leaves it in `injecting_user_tx` until it restarts.
+
+`relay jobs retry` can still send the transaction from a failed job. Before using it on `user_tx_failed`, remember that the user may have sent the money again.
+
+### 7.6 Two independent Phase-2 caps (distinct status codes)
 
 Phase 2 enforces **two separate** limits with **different** status codes, and the absolute backstop is checked **first**:
 
