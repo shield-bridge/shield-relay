@@ -39,11 +39,13 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
 
   // Permissive CORS — the web client deploys to many origins (IPFS gateways,
   // custom domains). The relay exposes no credentialed/cookie surface.
+  // x-job-secret must be listed: the status poll carries the job's token in that header,
+  // and a browser will not send a header the preflight response does not allow.
   app.addHook('onRequest', async (req, reply) => {
     reply.headers({
       'access-control-allow-origin': '*',
       'access-control-allow-methods': 'GET, POST, OPTIONS',
-      'access-control-allow-headers': 'content-type',
+      'access-control-allow-headers': 'content-type, x-job-secret',
     });
     if (req.method === 'OPTIONS') {
       reply.code(204);
