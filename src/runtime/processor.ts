@@ -10,10 +10,18 @@ import { HttpError } from '../server/errors.js';
 import { frame, type StatusFrame } from '../server/statusFrames.js';
 import { toWireStatus } from '../core/jobs.js';
 import { generateJobSecret, generateMemo, hashJobSecret, checkJobSecret } from '../server/auth.js';
-import { broadcastPayment, verifyPaymentUnshield, verifyPaymentLanded, verifyPaymentLandedByScan, paymentDigest } from '../core/payment.js';
+import { broadcastPayment, verifyPaymentUnshield, verifyPaymentLanded, paymentDigest } from '../core/payment.js';
 import { injectUserTransaction } from '../core/inject.js';
+import { TransactionTooLargeError } from '../core/broadcast.js';
+import {
+  findSentOperation,
+  includedOperationApplied,
+  isTransactionRejected,
+  nodeHasBlockAfter,
+  transactionState,
+} from '../core/outcome.js';
 import { quoteFee, checkSubmittedTxCount } from '../core/feeSchedule.js';
-import { readCounter, broadcastAlreadyLanded, classifyTaskError } from './reconcile.js';
+import { readCounter, classifyTaskError, type TaskErrorAction } from './reconcile.js';
 
 const HEX = /^[0-9a-fA-F]+$/;
 const MAX_TXN_HEX = 100_000;
@@ -22,16 +30,12 @@ const MAX_TX_COUNT = 256; // sanity bound on a fee quote request
 // of the fee config. The client's BATCH_MAX_ITEMS is 10; this leaves headroom for
 // note-management splits while bounding worst-case storage-burn loss from abuse.
 const MAX_INJECT_TXS = 32;
-// How many recent blocks the resume path scans for a broadcast payment op's hash to
-// recover its applied-status (we don't persist the inclusion level). Generous for a
-// prompt restart; the scan stops at the first match so the typical cost is 1-2 blocks.
-const RESUME_SCAN_DEPTH = 60;
 // Post-broadcast auto-reconcile budget. An UNKNOWN error AFTER a broadcast (e.g. an RPC
 // blip during the applied-check) must never terminal-fail the job — the op may have
-// landed. We re-enqueue to reconcile from chain state (the `landed` branch), bounded so
-// a sustained outage doesn't spin forever; after the cap the task is PARKED (left
-// non-terminal + the job in-progress) so a restart's rehydrate or `relay jobs retry`
-// finishes it — it is never flipped to *_failed. See classifyTaskError.
+// landed. We re-enqueue to look for it on chain (see outcome.ts), bounded so a sustained
+// outage doesn't spin forever; after the cap the task is PARKED (left non-terminal + the
+// job in-progress) so a restart's rehydrate finishes it — it is never flipped to *_failed
+// on a guess. See classifyTaskError, and settleUserTx for the user's transaction.
 const MAX_POST_BROADCAST_RECONCILE_TRIES = 8;
 const RECONCILE_RETRY_DELAY_MS = 4000;
 
@@ -50,16 +54,16 @@ export interface ProcessorDeps {
  * Store; the client reads them by polling GET /status (the single status transport).
  *
  * Crash-safety: the submit endpoints write a durable work_queue row BEFORE the
- * 2xx, and `runTask` is restart-safe — a counter pinned before `.send()` lets a
- * re-hydrated mid-flight task skip a re-broadcast that already landed.
+ * 2xx, and `runTask` is restart-safe — a counter pinned before `.send()` marks a task
+ * that may have been sent, so a re-run looks for it on chain before sending it again.
  */
 export class Processor {
   constructor(private readonly d: ProcessorDeps) {}
 
-  // In-memory count of post-broadcast auto-reconcile re-enqueues per task (bounds the
-  // retry loop without a schema change; resets on restart, where rehydrate gives a fresh
-  // budget). Cleared once the task settles.
-  private readonly reconcileTries = new Map<string, number>();
+  // In-memory count of auto-reconcile re-enqueues per task, and when its first error
+  // happened (bounds the retry loop without a schema change; resets on restart, where
+  // rehydrate gives a fresh budget). Cleared once the task settles.
+  private readonly reconcileTries = new Map<string, { count: number; since: number }>();
 
   // ── /get-worker-info ──────────────────────────────────────────────────────
   getWorkerInfo(txCountRaw?: unknown) {
@@ -252,30 +256,33 @@ export class Processor {
 
       const payment = JSON.parse(work.payloadJson) as ContractParams;
 
-      // Skip the gate + broadcast if a crash-interrupted broadcast already landed:
-      // it only reaches that state AFTER passing this same gate in a prior life.
-      const landed =
-        work.broadcastState !== 'none' &&
-        work.pinnedCounter != null &&
-        (await broadcastAlreadyLanded(worker.client, worker.tezosAddress, work.pinnedCounter));
-
       // Binding fee this payment must clear (legacy or scheduled quote; the fallback
-      // covers a pre-fee-schedule job row with a null quote). Needed by both branches.
+      // covers a pre-fee-schedule job row with a null quote).
       const expectedMutez = BigInt(job.quotedFeeMutez ?? Number(this.d.config.PAYMENT_AMOUNT_MUTEZ));
 
-      if (!landed) {
+      // If an earlier try may have sent this payment, look for the operation that carried
+      // it. The worker's counter can't tell: another job on this worker may have moved it,
+      // and trusting it would confirm a fee nobody paid.
+      const pinned = work.broadcastState === 'none' ? null : work.pinnedCounter;
+      const earlier = pinned == null ? undefined : await this.findPayment(worker, pinned, payment, expectedMutez);
+
+      if (!earlier?.paid) {
         // ── THE FIREWALL: verify BEFORE broadcast ─────────────────────────────
         // Simulate the submitted op and require it unshields >= the binding fee to
         // THIS worker's own tz1. An op that pays anyone else (or pays nothing) is
         // rejected here, having spent zero gas — a dry run, not a broadcast. This is
         // what stops a hijacker getting the relay to inject an op of their choosing
         // for free.
+        //
+        // After a look-up, check at the same block. A payment that has landed can't pass
+        // this again, so on a newer block it could fail just because it landed since.
         const { ok, receivedMutez } = await verifyPaymentUnshield(
           worker.client,
           this.d.config.factoryContract,
           payment,
           worker.tezosAddress,
           expectedMutez,
+          earlier?.level,
         );
         if (!ok) {
           return this.failPayment(
@@ -294,8 +301,10 @@ export class Processor {
         }
 
         const stopTimer = this.d.metrics.broadcast.startTimer({ kind: 'payment' });
-        const counter = await readCounter(worker.client, worker.tezosAddress);
-        this.d.store.setBroadcasting(taskId, counter); // pin BEFORE send
+        // Pin BEFORE send. After a look-up, pin the counter it saw, not a newer one (see
+        // outcome.ts).
+        const counter = earlier?.counter ?? (await readCounter(worker.client, worker.tezosAddress));
+        this.d.store.setBroadcasting(taskId, counter);
         const { hash, level } = await broadcastPayment(
           worker.client,
           this.d.config.factoryContract,
@@ -314,40 +323,16 @@ export class Processor {
         // applied AND paid the worker before flipping the job to confirmed.
         const onChain = await verifyPaymentLanded(worker.client, hash, level, worker.tezosAddress, expectedMutez);
         if (!onChain.ok) {
+          // If that block doesn't show its result, it may have moved (a reorg). Don't fail
+          // it: the next try looks for it.
+          if ((await includedOperationApplied(worker.client, hash, level)) === undefined) {
+            throw new Error(`Payment op ${hash} was confirmed, but its result wasn't found yet.`);
+          }
           return this.failPayment(
             taskId,
             job.jobId,
             `Payment op ${hash} did not apply / underpaid on-chain (${onChain.receivedMutez} mutez to the worker, need >= ${expectedMutez}).`,
           );
-        }
-      } else {
-        // RESUME after a crash in the send→confirmation window: the op advanced the
-        // counter (landed) but was never applied-checked in its prior life. A malleable
-        // same-note loser lands as `failed`, so recover its status by scanning recent
-        // blocks for the op hash before confirming (we don't persist the level; the op is
-        // recent after a prompt restart). Not found in the window (long downtime) ⟹ accept
-        // with a log — the residual then needs an active attack AND a long outage.
-        if (work.opHash) {
-          const scanned = await verifyPaymentLandedByScan(
-            worker.client,
-            work.opHash,
-            worker.tezosAddress,
-            expectedMutez,
-            RESUME_SCAN_DEPTH,
-          );
-          if (scanned.checked && !scanned.ok) {
-            return this.failPayment(
-              taskId,
-              job.jobId,
-              `Resumed payment op ${work.opHash} did not apply / underpaid on-chain (${scanned.receivedMutez} mutez to the worker, need >= ${expectedMutez}).`,
-            );
-          }
-          if (!scanned.checked) {
-            this.d.logger.warn(
-              { jobId: job.jobId, opHash: work.opHash },
-              'resumed payment op not found in scan window — accepting (deep-downtime residual)',
-            );
-          }
         }
       }
 
@@ -358,70 +343,160 @@ export class Processor {
     } catch (e) {
       // UNKNOWN error: terminal-fail only if nothing was broadcast; otherwise reconcile
       // (the broadcast may have landed — never report a false payment_failed).
-      this.onTaskError('inject_payment', taskId, job.jobId, work.poolIndex, e);
+      await this.onTaskError('inject_payment', taskId, job.jobId, work.poolIndex, e);
     }
+  }
+
+  /**
+   * Did this worker send exactly this payment, and did it pay the fee? `pinnedCounter` is
+   * the worker's counter from before the try that may have sent it. Also returns the
+   * block it looked at, and the counter to pin for the next try.
+   */
+  private async findPayment(
+    worker: Worker,
+    pinnedCounter: number,
+    payment: ContractParams,
+    expectedMutez: bigint,
+  ): Promise<{ paid: boolean; level: number; counter: number }> {
+    const { client, tezosAddress } = worker;
+    const { operation, ...head } = await findSentOperation(client, tezosAddress, pinnedCounter, payment);
+    const paid =
+      operation?.applied === true &&
+      (await verifyPaymentLanded(client, operation.hash, operation.level, tezosAddress, expectedMutez)).ok;
+    return { paid, ...head };
   }
 
   /** Mark a payment terminally failed for a KNOWN failure (verification / applied-check
    *  said no). Distinct from onTaskError, which handles UNKNOWN thrown errors. */
   private failPayment(taskId: string, jobId: string, msg: string): void {
+    this.failTask('inject_payment', taskId, jobId, msg);
+  }
+
+  private completeUserTx(taskId: string, jobId: string, opHash: string): void {
+    this.reconcileTries.delete(taskId);
+    this.d.store.completeWork(taskId, jobId, 'completed', opHash);
+    this.d.metrics.jobs.inc({ status: 'completed' });
+    this.d.logger.info({ jobId, opHash }, 'user transaction completed');
+  }
+
+  private failTask(
+    kind: 'inject_payment' | 'inject_user_tx',
+    taskId: string,
+    jobId: string,
+    msg: string,
+  ): void {
+    const status = kind === 'inject_user_tx' ? 'user_tx_failed' : 'payment_failed';
     this.reconcileTries.delete(taskId);
     this.d.store.setWorkState(taskId, 'failed');
-    this.d.store.setJobStatus(jobId, 'payment_failed', { errorMessage: msg });
-    this.d.metrics.jobs.inc({ status: 'payment_failed' });
-    this.d.logger.warn({ jobId, msg }, 'payment failed');
+    this.d.store.setJobStatus(jobId, status, { errorMessage: msg });
+    this.d.metrics.jobs.inc({ status });
+    this.d.logger.warn({ jobId, taskId, msg }, `${kind} failed`);
+  }
+
+  private userTxState(worker: Worker, pinnedCounter: number | null, tx: ContractParams | ContractParams[]) {
+    return transactionState(worker.client, this.d.config.factoryContract, worker.tezosAddress, pinnedCounter, tx);
   }
 
   /**
-   * Handle an UNKNOWN thrown error from a payment/inject task. Pre-broadcast → terminal
-   * fail. Post-broadcast → never terminal-fail (the op may have landed): re-enqueue to
-   * reconcile from chain state, bounded, then park (leave non-terminal + recoverable).
+   * The user's transaction has used up its retries. Decide from the chain, never by
+   * guessing. Only report a failure if it can't go through any more: after a failure, the
+   * user may send the money again, and if both went through they'd pay twice. Returns
+   * false if it might still go through. `since` is when its first error happened.
+   */
+  private async settleUserTx(
+    taskId: string,
+    jobId: string,
+    worker: Worker,
+    err: unknown,
+    since: number,
+  ): Promise<boolean> {
+    const msg = err instanceof Error ? err.message : 'task failed';
+    const fail = (reason: string): true => {
+      this.failTask('inject_user_tx', taskId, jobId, reason);
+      return true;
+    };
+    const work = this.d.store.getWork(taskId);
+    if (!work || work.pinnedCounter == null) return fail(msg); // no try got as far as sending
+    const neverSent = work.broadcastState === 'none';
+    try {
+      const tx = JSON.parse(work.payloadJson) as ContractParams | ContractParams[];
+      const { state } = await this.userTxState(worker, neverSent ? null : work.pinnedCounter, tx);
+      if (state === 'applied') {
+        this.completeUserTx(taskId, jobId, work.opHash ?? 'recovered-on-restart');
+        return true;
+      }
+      if (state === 'dead') {
+        return fail("One of this transaction's notes has already been spent, so it can't go through.");
+      }
+      // Its notes are unspent, so if it was ever sent, it could still go through. If it
+      // wasn't, it's up to us, and we won't send it once a node that has everything it
+      // could have been built on rejects it.
+      if (neverSent && isTransactionRejected(err) && (await nodeHasBlockAfter(worker.client, since))) {
+        return fail(
+          err instanceof TransactionTooLargeError
+            ? msg
+            : `The contract rejected this transaction, so it was never sent (${msg}).`,
+        );
+      }
+    } catch (e) {
+      this.d.logger.warn({ taskId, err: String(e) }, 'could not look for the user transaction on chain');
+    }
+    return false;
+  }
+
+  /**
+   * Handle an UNKNOWN thrown error from a payment/inject task. A payment that was never
+   * sent → terminal fail (nothing was paid). Anything that may have been sent → never
+   * terminal-fail on a guess (the op may have landed): re-enqueue to look for it on chain,
+   * bounded, then park (leave non-terminal + recoverable). A user's transaction is retried
+   * even if it was never sent, because its fee is already paid. After its last try,
+   * settleUserTx decides.
    * This is the relay mirror of the Shield Bridge serverless injector's fund-safety fix.
    */
-  private onTaskError(
+  private async onTaskError(
     kind: 'inject_payment' | 'inject_user_tx',
     taskId: string,
     jobId: string,
     poolIndex: number,
     err: unknown,
-  ): void {
+  ): Promise<void> {
     const msg = err instanceof Error ? err.message : 'task failed';
-    const failStatus = kind === 'inject_user_tx' ? 'user_tx_failed' : 'payment_failed';
     const broadcastState = this.d.store.getWork(taskId)?.broadcastState ?? 'none';
-    const tries = this.reconcileTries.get(taskId) ?? 0;
-    const action = classifyTaskError(broadcastState, tries, MAX_POST_BROADCAST_RECONCILE_TRIES);
-
-    if (action === 'fail') {
-      // Nothing was broadcast → genuine terminal failure.
-      this.reconcileTries.delete(taskId);
-      this.d.store.setWorkState(taskId, 'failed');
-      this.d.store.setJobStatus(jobId, failStatus, { errorMessage: msg });
-      this.d.metrics.jobs.inc({ status: failStatus });
-      this.d.logger.warn({ jobId, taskId, msg }, `${kind} failed (pre-broadcast)`);
+    const { count: tries, since } = this.reconcileTries.get(taskId) ?? { count: 0, since: Date.now() };
+    let action: TaskErrorAction;
+    if (kind === 'inject_payment') {
+      action = classifyTaskError(broadcastState, tries, MAX_POST_BROADCAST_RECONCILE_TRIES);
+    } else if (tries < MAX_POST_BROADCAST_RECONCILE_TRIES) {
+      action = 'reconcile';
+    } else if (await this.settleUserTx(taskId, jobId, this.d.workers[poolIndex]!, err, since)) {
       return;
+    } else {
+      action = 'park';
     }
 
+    if (action === 'fail') return this.failTask(kind, taskId, jobId, msg);
+
     if (action === 'reconcile') {
-      // The op may have landed — re-run the task to reconcile from chain state (its
-      // `landed` branch). Leave the work NON-TERMINAL; never write *_failed here.
-      this.reconcileTries.set(taskId, tries + 1);
+      // Re-run the task, which looks for it on chain first if it may have been sent. Leave
+      // the work NON-TERMINAL; never write *_failed here.
+      this.reconcileTries.set(taskId, { count: tries + 1, since });
       this.d.logger.warn(
-        { jobId, taskId, tries, msg },
-        `${kind} post-broadcast error — re-queueing to reconcile (not failing)`,
+        { jobId, taskId, tries, broadcastState, msg },
+        `${kind} error — re-queueing to check and retry (not failing)`,
       );
       const t = setTimeout(() => this.dispatch(poolIndex, taskId), RECONCILE_RETRY_DELAY_MS);
       (t as { unref?: () => void }).unref?.();
       return;
     }
 
-    // 'park': auto-reconcile exhausted (sustained outage). Leave the work non-terminal +
-    // the job in-progress so the next restart's rehydrate or an operator `relay jobs
-    // retry` finishes it. NEVER *_failed — the op likely landed; a false failure would
-    // strand the fee / report a phantom failure to the client.
+    // 'park': the retries are used up, and it might still go through. Leave the work
+    // non-terminal + the job in-progress so the next restart's rehydrate finishes it.
+    // NEVER *_failed — it may have landed; a false failure would strand the fee / report a
+    // phantom failure to the client.
     this.reconcileTries.delete(taskId);
     this.d.logger.error(
-      { jobId, taskId, msg },
-      `${kind} post-broadcast reconcile exhausted — left recoverable (NOT marked failed)`,
+      { jobId, taskId, broadcastState, msg },
+      `${kind} retries exhausted — left recoverable (NOT marked failed)`,
     );
   }
 
@@ -431,24 +506,29 @@ export class Processor {
     const job = this.d.store.getJob(work.jobId);
     if (!job) return;
     const worker = this.d.workers[work.poolIndex]!;
+    // Set if an earlier try may have sent it: the worker's counter from before that try.
+    const pinned = work.broadcastState === 'none' ? null : work.pinnedCounter;
 
     try {
       this.d.store.setWorkState(taskId, 'running');
 
-      const landed =
-        work.broadcastState !== 'none' &&
-        work.pinnedCounter != null &&
-        (await broadcastAlreadyLanded(worker.client, worker.tezosAddress, work.pinnedCounter));
+      const userTransaction = JSON.parse(work.payloadJson) as ContractParams | ContractParams[];
+
+      // If an earlier try may have sent it, look for it on chain. The worker's counter
+      // can't tell (see outcome.ts). If it isn't there, sending the same transaction again
+      // is safe: the chain won't let its notes be spent twice.
+      const earlier = pinned == null ? undefined : await this.userTxState(worker, pinned, userTransaction);
 
       let opHash: string;
-      if (landed) {
+      if (earlier?.state === 'applied') {
         opHash = work.opHash ?? 'recovered-on-restart';
       } else {
         const stopTimer = this.d.metrics.broadcast.startTimer({ kind: 'user_tx' });
-        const counter = await readCounter(worker.client, worker.tezosAddress);
-        this.d.store.setBroadcasting(taskId, counter); // pin BEFORE send
-        const userTransaction = JSON.parse(work.payloadJson) as ContractParams | ContractParams[];
-        opHash = await injectUserTransaction(
+        // Pin BEFORE send. After a look-up, pin the counter it saw, not a newer one (see
+        // outcome.ts).
+        const counter = earlier?.counter ?? (await readCounter(worker.client, worker.tezosAddress));
+        this.d.store.setBroadcasting(taskId, counter);
+        const sent = await injectUserTransaction(
           worker.client,
           this.d.config.factoryContract,
           userTransaction,
@@ -456,16 +536,32 @@ export class Processor {
           (h) => this.d.store.setBroadcast(taskId, h),
         );
         stopTimer();
+
+        // Confirmed means included, not applied: an included operation can still fail. Only
+        // report success if it applied, in this operation or (if its block can't say, or
+        // another operation got there first) anywhere else on chain.
+        const applied = await includedOperationApplied(worker.client, sent.hash, sent.level);
+        if (!applied && (await this.userTxState(worker, counter, userTransaction)).state !== 'applied') {
+          if (applied === undefined) {
+            throw new Error(`Operation ${sent.hash} was confirmed, but its result wasn't found yet.`);
+          }
+          return this.failTask(
+            'inject_user_tx',
+            taskId,
+            job.jobId,
+            `Operation ${sent.hash} was included but failed on chain.`,
+          );
+        }
+        opHash = sent.hash;
       }
 
-      this.reconcileTries.delete(taskId);
-      this.d.store.completeWork(taskId, job.jobId, 'completed', opHash);
-      this.d.metrics.jobs.inc({ status: 'completed' });
-      this.d.logger.info({ jobId: job.jobId, opHash }, 'user transaction completed');
+      this.completeUserTx(taskId, job.jobId, opHash);
     } catch (e) {
-      // UNKNOWN error: terminal-fail only if nothing was broadcast; otherwise reconcile
-      // (the user op may have landed — never report a false user_tx_failed).
-      this.onTaskError('inject_user_tx', taskId, job.jobId, work.poolIndex, e);
+      // If the transaction was rejected, this try sent nothing. Record that, unless an
+      // earlier try may have sent it.
+      if (pinned == null && isTransactionRejected(e)) this.d.store.clearBroadcasting(taskId);
+      // Otherwise it may have landed — never report a false user_tx_failed.
+      await this.onTaskError('inject_user_tx', taskId, job.jobId, work.poolIndex, e);
     }
   }
 

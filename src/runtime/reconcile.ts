@@ -18,9 +18,10 @@ export type TaskErrorAction = 'fail' | 'reconcile' | 'park';
  *   - broadcast in flight, tries < max → 'reconcile' (re-run to resolve from chain state)
  *   - broadcast in flight, exhausted   → 'park'      (leave non-terminal + recoverable)
  *
- * Note: a KNOWN on-chain failure (the explicit applied-check / scan saying "did not
- * apply") is handled directly by the caller's failPayment path, not here — this governs
- * only UNKNOWN thrown errors.
+ * Note: a KNOWN on-chain failure (the explicit applied-check saying "did not apply") is
+ * handled directly by the caller, not here — this governs only UNKNOWN thrown errors. And
+ * it's only for payments: a user's transaction has its fee already paid, so the processor
+ * also retries it if it was never sent, then decides from the chain (settleUserTx).
  */
 export function classifyTaskError(
   broadcastState: BroadcastState,
@@ -32,33 +33,14 @@ export function classifyTaskError(
 }
 
 /**
- * Read a tz1 account's current counter. We pin this BEFORE `.send()`; after our
- * op confirms, the counter advances by exactly one.
+ * Read a tz1 account's current counter. We record ("pin") it just before `.send()`, which
+ * marks that this try may have sent the operation.
+ *
+ * The counter alone never shows that OUR operation landed. Every job on this worker uses
+ * the same counter, and another job can run between two tries of this one. outcome.ts
+ * looks for the transaction itself.
  */
 export async function readCounter(client: TezosToolkit, address: string): Promise<number> {
   const contract = await client.rpc.getContract(address);
   return Number(contract.counter ?? 0);
-}
-
-/**
- * Decide, on crash-restart, whether a task's broadcast already landed.
- *
- * Because the per-worker queue strictly serializes everything signed by this tz1,
- * NO other op from it can be concurrent — so if the on-chain counter has advanced
- * past the value we pinned before `.send()`, it can only be because OUR op landed.
- * That makes the counter advance a reliable "already broadcast" signal even when
- * the op hash was never durably recorded (crash between send and the hash write).
- *
- * Returns true → skip re-broadcast (resume at the post-send step). The Sapling
- * nullifiers are the ultimate backstop: re-broadcasting the same txns can never
- * double-spend (the chain rejects the duplicate nullifier), so a wrong answer
- * here wastes gas at worst, it cannot lose funds.
- */
-export async function broadcastAlreadyLanded(
-  client: TezosToolkit,
-  address: string,
-  pinnedCounter: number,
-): Promise<boolean> {
-  const current = await readCounter(client, address);
-  return current > pinnedCounter;
 }

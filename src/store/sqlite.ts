@@ -241,6 +241,12 @@ export class SqliteStore implements Store {
       .run(opHash, taskId);
   }
 
+  clearBroadcasting(taskId: string): void {
+    this.db
+      .prepare(`UPDATE work_queue SET broadcastState = 'none' WHERE taskId = ? AND broadcastState = 'broadcasting'`)
+      .run(taskId);
+  }
+
   completeWork(taskId: string, jobId: string, jobStatus: JobStatus, userTxHash?: string): void {
     const txn = this.db.transaction(() => {
       this.db
@@ -368,7 +374,7 @@ export class SqliteStore implements Store {
       if (work.state !== 'failed') return { changed: false, kind: work.kind, jobId: work.jobId };
 
       // Re-arm the durable row. broadcastState/pinnedCounter/opHash/attempts are LEFT INTACT
-      // so the boot reconcile (broadcastAlreadyLanded) skips a re-broadcast that already landed.
+      // so the next boot looks for it on chain first, and skips a re-broadcast that already landed.
       this.db.prepare(`UPDATE work_queue SET state = 'queued' WHERE taskId = ?`).run(taskId);
       // Post-enqueue status for the kind: matches the normal (job.status, work.state) pairing
       // AND blocks a duplicate user re-submit (submitPayment wants info_generated; submitUserTx

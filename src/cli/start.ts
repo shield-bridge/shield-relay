@@ -18,8 +18,8 @@ import { Alerter } from '../observability/alerting.js';
  * `relay start` — wire the whole relay together and listen.
  *
  * SQLite store, build the worker pool (pure tz1 broadcasters — no proving), serve
- * the HTTP routes (status via GET /status polling), boot re-hydration + counter-pin
- * reconcile, the low-gas watchdog, and a bounded SIGTERM drain (DRAIN_TIMEOUT_MS).
+ * the HTTP routes (status via GET /status polling), boot re-hydration, the low-gas
+ * watchdog, and a bounded SIGTERM drain (DRAIN_TIMEOUT_MS).
  */
 export async function start(): Promise<void> {
   const cfg = loadConfig();
@@ -63,7 +63,7 @@ export async function start(): Promise<void> {
   const queue = new WorkerQueue();
   const processor = new Processor({ config: cfg, store, queue, workers, logger, metrics });
 
-  // Resume any paid-but-unfinished work from before a restart (counter-pin safe).
+  // Resume any unfinished work from before a restart (checks the chain before re-sending).
   rehydrate(store, queue, processor, logger);
 
   let ready = false;

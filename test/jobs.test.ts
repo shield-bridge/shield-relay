@@ -60,8 +60,8 @@ describe('dead-letter ops — store layer', () => {
 
     const w = store.getWork(taskId)!;
     expect(w.state).toBe('queued');
-    // The crux: leaving these intact is what arms broadcastAlreadyLanded on the next boot,
-    // so an op that already landed is NOT re-broadcast.
+    // The crux: leaving these intact is what makes the next boot look for the op on chain,
+    // so one that already landed is NOT re-broadcast.
     expect(w.pinnedCounter).toBe(42);
     expect(w.opHash).toBe('op-landed');
     expect(w.broadcastState).toBe('broadcast');
@@ -70,6 +70,19 @@ describe('dead-letter ops — store layer', () => {
     const job = store.getJob(jobId)!;
     expect(job.status).toBe('injecting_user_tx'); // post-enqueue status blocks a duplicate re-submit
     expect(job.errorMessage).toBeNull();
+  });
+
+  it('clearBroadcasting: records that nothing was sent, but never forgets a known send', () => {
+    const store = freshStore();
+    const { taskId } = seedFailed(store, 'inject_user_tx', 'injecting_user_tx', { workState: 'running' });
+    store.setBroadcasting(taskId, 42);
+    store.clearBroadcasting(taskId);
+    expect(store.getWork(taskId)).toMatchObject({ broadcastState: 'none', pinnedCounter: 42 });
+
+    store.setBroadcasting(taskId, 43);
+    store.setBroadcast(taskId, 'op-sent');
+    store.clearBroadcasting(taskId);
+    expect(store.getWork(taskId)).toMatchObject({ broadcastState: 'broadcast', pinnedCounter: 43, opHash: 'op-sent' });
   });
 
   it('retryWork(inject_payment): failed→queued, job→queued (not info_generated)', () => {
