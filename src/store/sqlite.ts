@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS work_queue (
   opHash         TEXT,
   pinnedCounter  INTEGER,
   attempts       INTEGER NOT NULL DEFAULT 0,
-  discardedAt    INTEGER
+  discardedAt    INTEGER,
+  failedSends    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS work_queue_rehydrate ON work_queue(state, poolIndex, chainSeq);
 
@@ -104,6 +105,7 @@ export class SqliteStore implements Store {
    *  Fresh installs get the column from the CREATE TABLE above; this is a no-op for them. */
   private migrate(): void {
     this.ensureColumn('work_queue', 'discardedAt', 'INTEGER');
+    this.ensureColumn('work_queue', 'failedSends', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('jobs', 'quotedFeeMutez', 'INTEGER');
     this.ensureColumn('jobs', 'quotedTxCount', 'INTEGER');
     this.ensureColumn('jobs', 'legacyQuote', 'INTEGER NOT NULL DEFAULT 1');
@@ -181,6 +183,13 @@ export class SqliteStore implements Store {
     }
   }
 
+  paymentConsumedAt(digest: string): number | undefined {
+    const row = this.db.prepare('SELECT consumedAt FROM consumed_payments WHERE digest = ?').get(digest) as
+      | { consumedAt: number }
+      | undefined;
+    return row && (row.consumedAt + 1) * 1000; // saved in seconds, rounded down
+  }
+
   // ── work queue ────────────────────────────────────────────────────────────────
   enqueueWork(work: NewWork, expectedStatus: JobStatus, nextStatus: JobStatus): number | null {
     const txn = this.db.transaction((): number | null => {
@@ -245,6 +254,10 @@ export class SqliteStore implements Store {
     this.db
       .prepare(`UPDATE work_queue SET broadcastState = 'none' WHERE taskId = ? AND broadcastState = 'broadcasting'`)
       .run(taskId);
+  }
+
+  addFailedSend(taskId: string): void {
+    this.db.prepare(`UPDATE work_queue SET failedSends = failedSends + 1 WHERE taskId = ?`).run(taskId);
   }
 
   completeWork(taskId: string, jobId: string, jobStatus: JobStatus, userTxHash?: string): void {

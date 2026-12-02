@@ -3,14 +3,15 @@ import type { TezosToolkit } from '@tezos-x/octez.js';
 import type { ContractParams } from './types.js';
 import { resolveSetAddress } from './setAddress.js';
 import { sendSaplingOpCapped } from './broadcast.js';
+import { waitForOperation, type IncludedOperation } from './blocks.js';
 
 /**
  * Phase 1 — broadcast the user's payment (a PUBLIC unshield of the relay fee out
  * of the XTZ Set contract to the worker's tz1) from the PAYMENT worker's tz1.
  * `onBroadcast` fires with the op hash *after* `.send()` resolves but *before*
  * confirmation, so the caller can durably record the broadcast intent (P2
- * counter-pin) before awaiting confirmation. Returns the op hash + the level it
- * was included at (for the post-confirmation applied-check).
+ * counter-pin) before awaiting confirmation. Returns the operation as its block
+ * recorded it, which may be as failed: the caller must check what it paid.
  *
  * SECURITY: the caller MUST gate this on {@link verifyPaymentUnshield} first.
  * Broadcasting an unverified op is the original free-injection hole — this
@@ -22,55 +23,30 @@ export async function broadcastPayment(
   payment: ContractParams,
   confirmations: number,
   onBroadcast?: (opHash: string) => void,
-): Promise<{ hash: string; level: number }> {
+): Promise<IncludedOperation> {
   const xtzSetAddress = await resolveSetAddress(client, factoryAddress);
   const setContract = await client.contract.at(xtzSetAddress);
   const op = await sendSaplingOpCapped(client, setContract.methodsObject.default!(payment.txns), 'payment');
   onBroadcast?.(op.hash);
-  await op.confirmation(confirmations);
-  return { hash: op.hash, level: op.includedInBlock };
+  return waitForOperation(client, op.hash, confirmations);
 }
 
-/**
- * Post-confirmation check: re-read the broadcast payment op from its inclusion block
- * and require it actually APPLIED and paid >= `expectedMutez` to the worker's tz1.
- *
- * This closes the proof-malleability race: two re-randomized unshields spending the
- * SAME note can both pass the pre-broadcast simulation (note still unspent) and both
- * get broadcast on different workers; one lands, the OTHER is included as `failed`
- * (nullifier double-spend). The pre-broadcast gate can't see that — only the on-chain
- * result can — so without this the failed op would still flip the job to confirmed and
- * let its Phase 2 inject for free. Reuses {@link sumAppliedTransfersTo}: a `failed`
- * top-level op contributes nothing, so it fails the check.
- */
-export async function verifyPaymentLanded(
-  client: TezosToolkit,
-  opHash: string,
-  level: number,
-  workerTz1: string,
-  expectedMutez: bigint,
-): Promise<{ ok: boolean; receivedMutez: bigint }> {
-  const block = (await client.rpc.getBlock({ block: String(level) })) as {
-    operations?: { hash?: string; contents?: SimContent[] }[][];
-  };
-  // Manager operations live in validation pass index 3.
-  const entry = block.operations?.[3]?.find((o) => o.hash === opHash);
-  if (!entry?.contents) return { ok: false, receivedMutez: 0n };
-  const receivedMutez = sumAppliedTransfersTo(entry.contents, workerTz1);
-  return { ok: receivedMutez >= expectedMutez, receivedMutez };
+/** The parts of an operation's result that we read, from a dry run or a block. Public
+ *  transparent outputs only — no sapling decryption is ever needed to verify a payment. */
+export interface OpResult {
+  status?: string;
+  errors?: { id?: string }[];
 }
-
-/** The bits of a simulate_operation result we read. Public transparent outputs
- *  only — no sapling decryption is ever needed to verify a payment. */
 export interface SimInternalResult {
   kind: string;
   destination?: string;
   amount?: string;
-  result?: { status?: string };
+  parameters?: { value?: unknown };
+  result?: OpResult;
 }
 export interface SimContent {
   metadata?: {
-    operation_result?: { status?: string };
+    operation_result?: OpResult;
     internal_operation_results?: SimInternalResult[];
   };
 }
@@ -114,7 +90,7 @@ export function sumAppliedTransfersTo(contents: SimContent[], recipient: string)
  * request. `simulate_operation` needs no signature and the prepared op is budgeted
  * with the protocol's hard gas max, so the dry run has room to execute.
  *
- * `level` is the block to simulate on (the newest one by default).
+ * `block` is the block to simulate on.
  */
 export async function verifyPaymentUnshield(
   client: TezosToolkit,
@@ -122,7 +98,7 @@ export async function verifyPaymentUnshield(
   payment: ContractParams,
   workerTz1: string,
   expectedMutez: bigint,
-  level?: number,
+  block = 'head',
 ): Promise<{ ok: boolean; receivedMutez: bigint }> {
   const xtzSetAddress = await resolveSetAddress(client, factoryAddress);
   const setContract = await client.contract.at(xtzSetAddress);
@@ -135,7 +111,7 @@ export async function verifyPaymentUnshield(
       operation: { branch: prepared.opOb.branch, contents: prepared.opOb.contents },
       chain_id: chainId,
     },
-    { block: level === undefined ? 'head' : String(level) },
+    { block },
   )) as { contents: SimContent[] };
 
   const receivedMutez = sumAppliedTransfersTo(sim.contents, workerTz1);
